@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-27. Current version: **4.11.0** (gaps batch: Windows CI stub, `HashMap::entries`, ui widgets, `std::time`/`std::io` on Windows + macOS ARM64, closures; released 2026-12-27; v4.10.1/v4.10.0 remain unreleased, v4.9.0 was previously released).
+Updated: 2026-12-27. Current version: **4.11.0** (gaps batch: Windows CI stub, `HashMap::entries`, ui widgets, `std::time`/`std::io` on Windows + macOS ARM64, closures; release pending CI; v4.10.1/v4.10.0 remain unreleased, v4.9.0 was previously released).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
 (atomics, `sleep`/`yield_now`, scoped threads, channel
@@ -75,7 +75,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   structural only. FerOS `tools/patch-alloc.py` now only
   sizes heap/ring when it sees `ferra_buckets`.
 - **Gaps batch part 3: closures (v4.11.0, 2026-12-16, landed on
-  `main` and released 2026-12-27):**
+  `main`; release pending CI):**
   capturing lambdas `|x| expr` / `|x| { ... }`, capture by value
   only (Copy copied, heap moved, read-only inside, `Fn`-like),
   `fn(T, U) -> R` value type, bare-fn coercion, escaping closures
@@ -96,8 +96,8 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
   `b32a84fb…`, `ferra 4.11.0` from both compilers (stage builds
   peak ~4.3 GB RSS; first attempts OOM-killed on the shared host,
   baseline identical). Notes: `docs/releases/RELEASE-v4.11.0.md`.
-- **Gaps batch part 2 (v4.11, 2026-12-16, landed on `main` and
-  released 2026-12-27):** `std::time` +
+- **Gaps batch part 2 (v4.11, 2026-12-16, landed on `main`; release
+  pending CI):** `std::time` +
   `std::io` (stdin, fd APIs, buffered reader/writer) on
   Windows x86-64 and macOS ARM64, removing the compile-error
   gates (freestanding still rejects both in the type

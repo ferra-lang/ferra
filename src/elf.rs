@@ -17741,14 +17741,12 @@ mod tests {
         // at TEXT_OFF + 106.
         assert_eq!(&elf[TEXT_OFF as usize..TEXT_OFF as usize + 4], [0x48, 0x8B, 0x04, 0x24]);
         assert_eq!(elf[TEXT_OFF as usize + 106], 0xE8);
-        // The imm64 42 load is in .text. Register allocation may choose any
-        // general-purpose destination register here (`48 B8`..`48 BF`).
+        // The shortest constant load for 42 is `mov r32, imm32` in .text;
+        // register allocation may choose any destination (`B8`..`BF`).
         assert!(elf
-            .windows(10)
+            .windows(5)
             .any(|w| {
-                (0xB8..=0xBF).contains(&w[1])
-                    && w[0] == 0x48
-                    && w[2..] == [42, 0, 0, 0, 0, 0, 0, 0]
+                (0xB8..=0xBF).contains(&w[0]) && w[1..] == [42, 0, 0, 0]
             }));
     }
 

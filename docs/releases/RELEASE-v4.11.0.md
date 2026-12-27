@@ -1,6 +1,6 @@
 # Ferra v4.11.0 — Release Notes
 
-> **Published 2026-12-27.** The numbers below were all
+> **Prepared 2026-12-27; publication is pending CI.** The numbers below were all
 > measured in this run. v4.11.0 is the gaps batch on top of the
 > (also not yet released) v4.10.1/v4.10.0: part 1 Windows CI stub,
 > `HashMap::entries()`, ui widgets; part 2 `std::time`/`std::io` on
