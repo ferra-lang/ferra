@@ -19120,13 +19120,13 @@ fn main() {
             IrInstr::SliceIndexAddr { .. }
         )));
         // Each slice box owned by `main` is dropped exactly once
-        // (`s` moves into `sum`, whose parameter drops it there).
+        // (`s` moves into `sum`, and `t`/`b` are dropped in `main`).
         assert_eq!(
             main.instrs
                 .iter()
                 .filter(|i| matches!(i, IrInstr::Drop { kind: DropKind::Slice, .. }))
                 .count(),
-            2,
+            3,
             "{}",
             format!("{ir}")
         );

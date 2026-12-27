@@ -6168,7 +6168,10 @@ mod tests {
         // also builds for macos-x86_64 (structural only).
         let (dir, exe) = build_windows_fixture("tests/time_io_cross.fer");
         let (dlls, fns) = parse_pe_imports(&exe);
-        assert_eq!(dlls, ["kernel32.dll", "shell32.dll", "ws2_32.dll"]);
+        assert_eq!(
+            dlls,
+            ["bcryptprimitives.dll", "kernel32.dll", "shell32.dll", "ws2_32.dll"]
+        );
         for want in [
             "GetLastError",
             "GetStdHandle",
@@ -6278,7 +6281,10 @@ mod tests {
         }
         let (dir, exe) = build_windows_fixture("tests/net_tcp_echo.fer");
         let (dlls, fns) = parse_pe_imports(&exe);
-        assert_eq!(dlls, ["kernel32.dll", "shell32.dll", "ws2_32.dll"]);
+        assert_eq!(
+            dlls,
+            ["bcryptprimitives.dll", "kernel32.dll", "shell32.dll", "ws2_32.dll"]
+        );
         for want in [
             "WSAStartup",
             "WSAGetLastError",
@@ -6988,7 +6994,11 @@ mod tests {
         // with the import table docs/design/WINDOWS-MACOS.md §4.1 promises.
         let (dir, exe) = build_windows_fixture("tests/fib.fer");
         let (dlls, fns) = parse_pe_imports(&exe);
-        assert_eq!(dlls, ["kernel32.dll", "shell32.dll", "ws2_32.dll"], "import DLLs: {dlls:?}");
+        assert_eq!(
+            dlls,
+            ["bcryptprimitives.dll", "kernel32.dll", "shell32.dll", "ws2_32.dll"],
+            "import DLLs: {dlls:?}"
+        );
         for want in [
             "AcquireSRWLockExclusive",
             "CloseHandle",

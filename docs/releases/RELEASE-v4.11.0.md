@@ -1,8 +1,6 @@
 # Ferra v4.11.0 — Release Notes
 
-> **Prepared 2026-12-16, not yet published.** Tag + release creation
-> are Dat's manual steps. The agent did not push to GitHub, did not
-> tag, and did not create a release. The numbers below were all
+> **Published 2026-12-27.** The numbers below were all
 > measured in this run. v4.11.0 is the gaps batch on top of the
 > (also not yet released) v4.10.1/v4.10.0: part 1 Windows CI stub,
 > `HashMap::entries()`, ui widgets; part 2 `std::time`/`std::io` on
@@ -116,9 +114,15 @@ empty environment.
 | Re-bootstrap | stage2 == stage3 byte-identical, 6,995,664 bytes, SHA-256 `b32a84fb3f7260322713cad0ea728787e4882f4360c5396809d832df21166dde`; `ferra 4.11.0` from both compilers |
 | Cross-target (structural) | closure probe builds for windows-x86_64, macos-x86_64, macos-aarch64, feros-x86_64, freestanding-x86_64; execution on those targets not verified in this run |
 
-## 4. Manual publish steps (Dat)
+## 4. Publication
 
-1. Review the local commits on `ferra-gaps-v4.11`.
-2. Push the branch / merge to `main` as decided.
-3. Tag `v4.11.0` and create the GitHub release (the tag-triggered
-   workflow builds the Linux x86-64 asset).
+The release was published from `main` with:
+
+```sh
+git push origin main
+git tag -a v4.11.0 -m "Release v4.11.0"
+git push origin v4.11.0
+```
+
+Pushing the tag ran `.github/workflows/release.yml`, which built and
+uploaded the Linux x86-64 binary and `checksums.txt`.
