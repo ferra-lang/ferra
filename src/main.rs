@@ -753,7 +753,11 @@ fn compile_to_asm_opts(
         .map_err(|e| codegen_error(file, &e))?;
     // v4.9: IR optimisation (docs/design/V4.9.md), mirrored
     // by `ir_optimise` in the Ferra-written compiler.
-    opt::optimise(&mut ir_prog);
+    // `FERRA_NO_OPT=1` skips it, to regenerate the unoptimised
+    // snapshots in `ferra-src/ir_oracle/`.
+    if std::env::var_os("FERRA_NO_OPT").is_none() {
+        opt::optimise(&mut ir_prog);
+    }
     let asm = if freestanding {
         codegen::emit_freestanding(
             &ir_prog,
@@ -1008,7 +1012,11 @@ fn build_program(
         .map_err(|e| codegen_error(file, &e))?;
     // v4.9: IR optimisation (docs/design/V4.9.md), mirrored
     // by `ir_optimise` in the Ferra-written compiler.
-    opt::optimise(&mut ir_prog);
+    // `FERRA_NO_OPT=1` skips it, to regenerate the unoptimised
+    // snapshots in `ferra-src/ir_oracle/`.
+    if std::env::var_os("FERRA_NO_OPT").is_none() {
+        opt::optimise(&mut ir_prog);
+    }
     // `std::net` (docs/design/NET.md §1) works on Linux (raw
     // syscalls) and Windows (Winsock, §1.9); a program that
     // uses it must not cross-compile to macOS or FerOS.
@@ -4152,6 +4160,13 @@ mod tests {
         assert_eq!(code, 0, "stderr: {stderr}");
         assert_eq!(stdout, expected);
         assert!(stderr.is_empty());
+    }
+
+    #[test]
+    fn e2e_borrow_ends_with_call() {
+        let (out, _, code) = build_and_run_fixture("tests/borrow_ends_with_call.fer");
+        assert_eq!(code, 0);
+        assert_eq!(out, "6\n9\n3 4\n14\n11\n2\n");
     }
 
     #[test]

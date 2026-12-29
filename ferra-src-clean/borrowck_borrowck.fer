@@ -126,7 +126,7 @@ pub const BC_USE_WRITE: i32 = 2;
 pub const BC_ESC_RETURN: i32 = 0;
 pub const BC_ESC_BLOCK_TAIL: i32 = 1;
 
-pub const BC_LOAN_STRIDE: i32 = 9;
+pub const BC_LOAN_STRIDE: i32 = 10;
 pub const BC_LOAN_ROOT: i32 = 0;
 pub const BC_LOAN_PSTART: i32 = 1;
 pub const BC_LOAN_PLEN: i32 = 2;
@@ -136,6 +136,11 @@ pub const BC_LOAN_BVAR: i32 = 5;
 pub const BC_LOAN_DERIVED: i32 = 6;
 pub const BC_LOAN_FREEZE: i32 = 7;
 pub const BC_LOAN_LINE: i32 = 8;
+// v4.12.1: creation order. A transient loan older than the
+// block being checked belongs to an enclosing expression that
+// is still being evaluated, so the statements of the block
+// must not end it.
+pub const BC_LOAN_BORN: i32 = 9;
 
 pub const BC_BORROWER_VAR: i32 = 0;
 pub const BC_BORROWER_TRANSIENT: i32 = 1;
@@ -564,6 +569,8 @@ fn bc_resolve_place(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &V
 
 fn bc_loan_push(loans: &mut Vec<i32>, bc: &mut Vec<i32>, root: i32, pstart: i32, plen: i32, mutable: i32, bkind: i32, bvar: i32, derived: i32, freeze: i32, line: i32) {
     let pos = bc[BC_LOAN_LEN];
+    let born = bc[BC_NEXT_LOAN];
+    bc[BC_NEXT_LOAN] = born + 1;
     let entries = loans.len() / BC_LOAN_STRIDE;
     if entries == pos {
         loans.push(root);
@@ -575,6 +582,7 @@ fn bc_loan_push(loans: &mut Vec<i32>, bc: &mut Vec<i32>, root: i32, pstart: i32,
         loans.push(derived);
         loans.push(freeze);
         loans.push(line);
+        loans.push(born);
     } else {
         loans[pos * BC_LOAN_STRIDE + 0] = root;
         loans[pos * BC_LOAN_STRIDE + 1] = pstart;
@@ -585,6 +593,7 @@ fn bc_loan_push(loans: &mut Vec<i32>, bc: &mut Vec<i32>, root: i32, pstart: i32,
         loans[pos * BC_LOAN_STRIDE + 6] = derived;
         loans[pos * BC_LOAN_STRIDE + 7] = freeze;
         loans[pos * BC_LOAN_STRIDE + 8] = line;
+        loans[pos * BC_LOAN_STRIDE + 9] = born;
     }
     bc[BC_LOAN_LEN] = pos + 1;
 }
@@ -607,6 +616,8 @@ fn bc_kill_dead_loans(bc: &mut Vec<i32>, loans: &mut Vec<i32>, live: &Vec<i32>) 
             }
         } else if bkind == BC_BORROWER_ESCAPED {
             keep = true;
+        } else if loans[r * BC_LOAN_STRIDE + BC_LOAN_BORN] < bc[BC_LOAN_FLOOR] {
+            keep = true;
         }
         if keep {
             if w != r {
@@ -621,6 +632,47 @@ fn bc_kill_dead_loans(bc: &mut Vec<i32>, loans: &mut Vec<i32>, live: &Vec<i32>) 
         r += 1;
     }
     bc[BC_LOAN_LEN] = w;
+}
+
+// v4.12.1: end the transient loans numbered `from`..`to`
+// (values of `bc[BC_NEXT_LOAN]`) and return them, for
+// `bc_loans_extend`.
+fn bc_take_transient(bc: &mut Vec<i32>, loans: &mut Vec<i32>, from: i32, to: i32) -> Vec<i32> {
+    let mut taken: Vec<i32> = Vec::new();
+    let mut w = 0;
+    let mut r = 0;
+    while r < bc[BC_LOAN_LEN] {
+        let born = loans[r * BC_LOAN_STRIDE + BC_LOAN_BORN];
+        let mut s = 0;
+        if loans[r * BC_LOAN_STRIDE + BC_LOAN_BKIND] == BC_BORROWER_TRANSIENT && born >= from && born < to {
+            while s < BC_LOAN_STRIDE {
+                taken.push(loans[r * BC_LOAN_STRIDE + s]);
+                s += 1;
+            }
+        } else {
+            if w != r {
+                while s < BC_LOAN_STRIDE {
+                    loans[w * BC_LOAN_STRIDE + s] = loans[r * BC_LOAN_STRIDE + s];
+                    s += 1;
+                }
+            }
+            w += 1;
+        }
+        r += 1;
+    }
+    bc[BC_LOAN_LEN] = w;
+    return taken;
+}
+
+// v4.12.1: put loans taken by `bc_take_transient` back, with
+// the `born` numbers they had.
+fn bc_loans_extend(bc: &mut Vec<i32>, loans: &mut Vec<i32>, taken: &Vec<i32>) {
+    let mut j = 0;
+    while j + BC_LOAN_STRIDE <= taken.len() {
+        bc_loan_push(&mut *loans, &mut *bc,  taken[j + 0],  taken[j + 1],  taken[j + 2],  taken[j + 3],  taken[j + 4],  taken[j + 5],  taken[j + 6],  taken[j + 7],  taken[j + 8]);
+        loans[(bc[BC_LOAN_LEN] - 1) * BC_LOAN_STRIDE + BC_LOAN_BORN] = taken[j + BC_LOAN_BORN];
+        j += BC_LOAN_STRIDE;
+    }
 }
 
 // Drop every loan held by `var` (its old value is replaced).
@@ -685,6 +737,8 @@ fn bc_transfer_loans(loans: &mut Vec<i32>, bc: &mut Vec<i32>, from: i32, dest: i
             if loans[i * BC_LOAN_STRIDE + BC_LOAN_BKIND] == BC_BORROWER_VAR && loans[i * BC_LOAN_STRIDE + BC_LOAN_BVAR] == from {
                 loans[i * BC_LOAN_STRIDE + BC_LOAN_BKIND] = bkind;
                 loans[i * BC_LOAN_STRIDE + BC_LOAN_BVAR] = bvar;
+                loans[i * BC_LOAN_STRIDE + BC_LOAN_BORN] = bc[BC_NEXT_LOAN];
+                bc[BC_NEXT_LOAN] = bc[BC_NEXT_LOAN] + 1;
             }
             i += 1;
         }
@@ -1008,6 +1062,7 @@ fn bc_create_borrow(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: 
         extra.push(id);
         extra.push(1);
         extra.push(line);
+        extra.push(0);
         let mut l = 0;
         while l < bc[BC_LOAN_LEN] {
             let lf = loans[l * BC_LOAN_STRIDE + BC_LOAN_FREEZE];
@@ -1023,6 +1078,7 @@ fn bc_create_borrow(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: 
                 extra.push(id);
                 extra.push(1);
                 extra.push(line);
+                extra.push(0);
             }
             l += 1;
         }
@@ -3095,7 +3151,15 @@ fn bc_pop_scope(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &Vec
 
 fn bc_check_block(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, start: i32, len: i32, dest: i32, value_ctx: i32, escape_ctx: i32) {
     bc_push_scope(&mut *bc);
+    let floor = bc[BC_LOAN_FLOOR];
+    let entry = bc[BC_NEXT_LOAN];
+    bc[BC_LOAN_FLOOR] = entry;
     bc_check_block_stmts(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  start,  len,  dest,  value_ctx,  escape_ctx);
+    if value_ctx < 0 {
+        // No value leaves the block: its last statement is over.
+        let _over = bc_take_transient(&mut *bc, &mut *loans, entry, bc[BC_NEXT_LOAN]);
+    }
+    bc[BC_LOAN_FLOOR] = floor;
     bc_pop_scope(p, &mut *bc, &mut *em, &*vars, &mut *scopes, &mut *loans);
 }
 
@@ -3721,10 +3785,13 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
     }
     if kind == AST_EXPR_IF {
         let cond = ast_a(&p.nodes, e);
+        let mark = bc[BC_NEXT_LOAN];
         bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  cond,  BC_CTX_READ,  BC_DEST_TRANSIENT);
         if bc[BC_OK] == 0 {
             return;
         }
+        // The condition is a finished value: its borrows end.
+        let _cond_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
         // v1.1 (DOGFOOD item 1): flow-sensitive moves — each
@@ -3741,6 +3808,9 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             let then_snap = bc_snapshot_moved(&*vars, &*bc);
             bc_join_moved_into(&mut acc, &then_snap);
             bc_restore_moved(&mut *vars, &before);
+            // Only one branch runs: the `else` branch does not see
+            // the loans of the other one.
+            let then_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
             let els = ast_b(&p.nodes, e);
             if els >= 0 {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  els,  BC_CTX_DROP,  BC_DEST_TRANSIENT);
@@ -3750,6 +3820,7 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 let else_snap = bc_snapshot_moved(&*vars, &*bc);
                 bc_join_moved_into(&mut acc, &else_snap);
             }
+            bc_loans_extend(&mut *bc, &mut *loans, &then_loans);
         } else {
             bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  dest,  ctx,  BC_ESC_BLOCK_TAIL);
             if bc[BC_OK] == 0 {
@@ -3758,6 +3829,9 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             let then_snap = bc_snapshot_moved(&*vars, &*bc);
             bc_join_moved_into(&mut acc, &then_snap);
             bc_restore_moved(&mut *vars, &before);
+            // Only one branch runs: the `else` branch does not see
+            // the loans of the other one.
+            let then_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
             let els = ast_b(&p.nodes, e);
             if els >= 0 {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  els,  ctx,  dest);
@@ -3767,6 +3841,7 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 let else_snap = bc_snapshot_moved(&*vars, &*bc);
                 bc_join_moved_into(&mut acc, &else_snap);
             }
+            bc_loans_extend(&mut *bc, &mut *loans, &then_loans);
         }
         bc_restore_moved(&mut *vars, &acc);
         return;
@@ -3818,11 +3893,13 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
         bc_enter_loop(&mut *bc);
+        let mark = bc[BC_NEXT_LOAN];
         bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  cond,  BC_CTX_READ,  BC_DEST_TRANSIENT);
         if bc[BC_OK] == 0 {
             bc_exit_loop(&mut *bc, &mut *loopused);
             return;
         }
+        let _cond_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
         bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  BC_DEST_TRANSIENT,  -1,  BC_ESC_BLOCK_TAIL);
         bc_exit_loop(&mut *bc, &mut *loopused);
         return;
@@ -3830,6 +3907,7 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
     if kind == AST_EXPR_FOR {
         let iter = ast_a(&p.nodes, e);
         let vorigins = bc_expr_borrow_of(p,  info, &*vars, &*scopes, &*bc, &*origins, &mut *paths,  iter);
+        let mark = bc[BC_NEXT_LOAN];
         bc_check_for_iter(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  iter);
         if bc[BC_OK] == 0 {
             return;
@@ -3862,7 +3940,7 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         // loop variable.
         let mut l = 0;
         while l < bc[BC_LOAN_LEN] {
-            if loans[l * BC_LOAN_STRIDE + BC_LOAN_BKIND] == BC_BORROWER_TRANSIENT {
+            if loans[l * BC_LOAN_STRIDE + BC_LOAN_BKIND] == BC_BORROWER_TRANSIENT && loans[l * BC_LOAN_STRIDE + BC_LOAN_BORN] >= mark {
                 loans[l * BC_LOAN_STRIDE + BC_LOAN_BKIND] = BC_BORROWER_VAR;
                 loans[l * BC_LOAN_STRIDE + BC_LOAN_BVAR] = id;
             }
@@ -3881,6 +3959,7 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
         let scrut_origins = bc_expr_borrow_of(p,  info, &*vars, &*scopes, &*bc, &*origins, &mut *paths,  scrut);
+        let mark = bc[BC_NEXT_LOAN];
         bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  scrut,  BC_CTX_READ,  BC_DEST_TRANSIENT);
         if bc[BC_OK] == 0 {
             return;
@@ -3896,10 +3975,19 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         // before or in any arm.
         let before = bc_snapshot_moved(&*vars, &*bc);
         let mut acc = bc_snapshot_copy(&before);
+        // The scrutinee's borrows last for the whole `match` when
+        // its value holds a reference (the patterns bind into it).
+        // Otherwise a block arm starts without them.
+        let scrut_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
+        let scrut_ref = tc_info_ty_contains_ref(info, scrut_ty);
+        let mut arm_loans: Vec<i32> = Vec::new();
         let mut k = 0;
         while k + 1 < llen {
             let pat = p.children[lst + k];
             let body = p.children[lst + k + 1];
+            if scrut_ref || ast_kind(&p.nodes, body) != AST_EXPR_BLOCK {
+                bc_loans_extend(&mut *bc, &mut *loans, &scrut_loans);
+            }
             bc_restore_moved(&mut *vars, &before);
             bc_push_scope(&mut *bc);
             bc_bind_pattern(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *origins, &*paths,  pat,  scrut_ty,  &scrut_origins);
@@ -3915,8 +4003,16 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 return;
             }
             bc_join_moved_into(&mut acc, &arm_snap);
+            // Only one arm runs (see `if`).
+            let ended = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
+            let mut j = 0;
+            while j < ended.len() {
+                arm_loans.push(ended[j]);
+                j += 1;
+            }
             k += 2;
         }
+        bc_loans_extend(&mut *bc, &mut *loans, &arm_loans);
         bc_restore_moved(&mut *vars, &acc);
         return;
     }
@@ -4214,6 +4310,86 @@ fn bc_borrow_place(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &
         i += 1;
     }
     bc_create_borrow(p, &mut *bc, &mut *em, vars, &mut *loans, &mut *paths,  res,  mutable,  dest,  bc[BC_CUR_LINE]);
+}
+
+// v4.12.1: whether no borrow passed to the function `f` can
+// outlive the call: neither the result nor anything reachable
+// from a parameter can hold a reference (or a lock guard).
+fn bc_call_ends_borrows(info: &ProgramInfo, f: i32) -> bool {
+    if !bc_holds_no_borrow(info, tc_info_fn_ret(info, f)) {
+        return false;
+    }
+    let mut i = 0;
+    while i < tc_info_fn_nparams(info, f) {
+        let mut t = tc_info_fn_param_ty(info, f, i);
+        if tc_info_ty_kind(info, t) == TY_REF {
+            t = tc_info_ty_a(info, t);
+        }
+        if !bc_holds_no_borrow(info, t) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// v4.12.1: a type whose values certainly hold no reference and
+// no lock guard. A type parameter may stand for `&T`, and
+// `dyn` / `impl` / `fn` hide what they hold: all of those
+// answer no.
+fn bc_holds_no_borrow(info: &ProgramInfo, t: i32) -> bool {
+    let k = tc_info_ty_kind(info, t);
+    if k == TY_INT || k == TY_FLOAT || k == TY_BOOL || k == TY_CHAR || k == TY_UNIT || k == TY_STR || k == TY_STRING {
+        return true;
+    }
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_VEC || k == TY_BOX {
+        return bc_holds_no_borrow(info, tc_info_ty_a(info, t));
+    }
+    if k == TY_NAMED {
+        let n = tc_info_ty_named_name(info, t);
+        if n != "Option" && n != "Result" && n != "HashMap" && !tc_info_is_struct(info, &n) && !tc_info_is_enum(info, &n) {
+            return false;
+        }
+    } else if k != TY_TUPLE {
+        return false;
+    }
+    let mut i = 0;
+    while i < tc_info_ty_nargs(info, t) {
+        if !bc_holds_no_borrow(info, tc_info_ty_arg(info, t, i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// v4.12.1: an argument that is only a borrow of a variable or
+// of a part of one (`v`, `&v`, `&mut v.f[i]`): it creates no
+// other temporary (a lock guard, say) that lives until the end
+// of the statement.
+fn bc_is_plain_borrow(p: &Program, e: i32) -> bool {
+    if ast_kind(&p.nodes, e) == AST_EXPR_UNARY {
+        let op = ast_i0(&p.nodes, e);
+        if op == AST_UN_REF || op == AST_UN_REFMUT {
+            return bc_is_plain_place(p, ast_a(&p.nodes, e));
+        }
+    }
+    return bc_is_plain_place(p, e);
+}
+
+fn bc_is_plain_place(p: &Program, e: i32) -> bool {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_IDENT {
+        return true;
+    }
+    if kind == AST_EXPR_FIELD || (kind == AST_EXPR_UNARY && ast_i0(&p.nodes, e) == AST_UN_DEREF) {
+        return bc_is_plain_place(p, ast_a(&p.nodes, e));
+    }
+    if kind == AST_EXPR_INDEX {
+        let ik = ast_kind(&p.nodes, ast_b(&p.nodes, e));
+        return (ik == AST_EXPR_IDENT || ik == AST_EXPR_INT) && bc_is_plain_place(p, ast_a(&p.nodes, e));
+    }
+    return false;
 }
 
 // v4.12: a call argument. A `&mut T` variable passed where the
@@ -4574,8 +4750,14 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         if callee_fn >= 0 && tc_info_ty_contains_ref(info, tc_info_fn_ret(info, callee_fn)) {
             callee_fn = -1;
         }
+        // v4.12.1: the call keeps none of its arguments, so their
+        // borrows end with it, not with the statement:
+        // `size(&mut v) + size(&mut v)`.
+        let ends = callee_fn >= 0 && bc_call_ends_borrows(info, callee_fn);
+        let mut ended: Vec<i32> = Vec::new();
         let mut i = 0;
         while i < args_len {
+            let mark = bc[BC_NEXT_LOAN];
             let mut param = -1;
             if callee_fn >= 0 && i < tc_info_fn_nparams(info, callee_fn) {
                 param = tc_info_fn_param_ty(info, callee_fn, i);
@@ -4584,7 +4766,16 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             if bc[BC_OK] == 0 {
                 return;
             }
+            if ends && bc_is_plain_borrow(p, p.children[args_start + i]) {
+                ended.push(mark);
+                ended.push(bc[BC_NEXT_LOAN]);
+            }
             i += 1;
+        }
+        let mut j = 0;
+        while j + 1 < ended.len() {
+            let _over = bc_take_transient(&mut *bc, &mut *loans, ended[j], ended[j + 1]);
+            j += 2;
         }
         return;
     }

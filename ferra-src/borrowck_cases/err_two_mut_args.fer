@@ -1,0 +1,9 @@
+// v4.12.1: two arguments of one call still conflict.
+fn both(a: &mut i64, b: &mut i64) -> i64 {
+    return *a + *b;
+}
+
+fn main() {
+    let mut x: i64 = 0;
+    println!("{}", both(&mut x, &mut x));
+}

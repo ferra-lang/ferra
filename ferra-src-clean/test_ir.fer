@@ -7,8 +7,10 @@
 // documented way; 1 means an unexpected failure.
 //
 // Oracle snapshots live in `ferra-src/ir_oracle/` (generated
-// with `ferra check <file> --dump-ir` on the frozen Rust
-// compiler; each file ends with the trailing `ok: ...` line,
+// with `FERRA_NO_OPT=1 ferra check <file> --dump-ir` on the
+// Rust compiler, since this test compares the IR before the
+// optimiser; `ir_oracle/opt/` holds optimised dumps, generated
+// without FERRA_NO_OPT, for `test_driver.fer`; each file ends with the trailing `ok: ...` line,
 // which is stripped before comparing). The float prelude fn
 // (`__ferra_f64_to_string`) is stripped from BOTH sides
 // before comparing (see `strip_prelude_fn`): the Rust oracle

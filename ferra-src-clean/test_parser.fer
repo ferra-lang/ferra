@@ -611,7 +611,7 @@ fn main() -> i32 {
     if expect_src_items("fn main() { unsafe { asm!(\"nop\"); } }\n".to_string(), "F", "main", "synth-asm") { passed += 1; } else { failed += 1; }
     if expect_err("fn main() {\n".to_string(), "expected '}', found end of file", 2, 1, "err-unclosed-fn") { passed += 1; } else { failed += 1; }
     if expect_err("fn main() { let x = 1 }".to_string(), "expected ';', found '}'", 1, 23, "err-let-semi") { passed += 1; } else { failed += 1; }
-    if expect_err("fn f(x: fn) {}".to_string(), "expected type, found 'fn'", 1, 9, "err-bad-type") { passed += 1; } else { failed += 1; }
+    if expect_err("fn f(x: fn) {}".to_string(), "expected '(' after `fn` in a function type, found ')'", 1, 11, "err-bad-type") { passed += 1; } else { failed += 1; }
     if expect_err("fn main() {\n    match 1 {\n        0 1,\n    }\n}\n".to_string(), "expected '=>', found integer '1'", 3, 11, "err-match-arrow") { passed += 1; } else { failed += 1; }
     if expect_err("fn main() { let v = vec![1, 2; }".to_string(), "expected ']', found ';'", 1, 30, "err-vec-macro") { passed += 1; } else { failed += 1; }
     if report(check_cfg(), "cfg-attribute-encoding") { passed += 1; } else { failed += 1; }

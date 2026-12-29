@@ -1,0 +1,65 @@
+// v4.12.1: a borrow passed to a function that returns no
+// reference ends with the call, not with the statement.
+// Prints 6, 9, 3 4, 14, 11, 2.
+struct Bag {
+    items: Vec<i64>,
+    hits: i64,
+}
+
+fn size(v: &mut Vec<i64>) -> i64 {
+    v.push(1);
+    return v.len() as i64;
+}
+
+fn total(v: &[i64]) -> i64 {
+    let mut s = 0i64;
+    for x in v {
+        s += x;
+    }
+    return s;
+}
+
+fn hit(b: &mut Bag, by: i64) -> i64 {
+    b.hits += by;
+    return b.hits;
+}
+
+fn twice(v: &mut Vec<i64>) -> i64 {
+    return size(v) + size(v);
+}
+
+fn pick(flag: bool, v: &mut Vec<i64>) -> i64 {
+    // Each branch borrows on its own.
+    let r = if flag {
+        size(v)
+    } else {
+        size(v) + 1
+    };
+    if (v.len() as i64) > 2 {
+        v.push(2);
+    }
+    while (v.len() as i64) < 10 {
+        v.push(3);
+    }
+    return r + match size(v) {
+        0 => {
+            size(v)
+        },
+        _ => 0,
+    };
+}
+
+fn main() {
+    let mut v: Vec<i64> = vec![5];
+    let a = total(&v) + size(&mut v) - 1;
+    println!("{}", a);
+    println!("{}", twice(&mut v) + size(&mut v) - 3);
+    let mut w: Vec<i64> = vec![1, 1];
+    println!("{} {}", size(&mut w), w.len() + 1);
+    let mut b = Bag { items: vec![1, 2], hits: 0 };
+    println!("{}", hit(&mut b, 4) + hit(&mut b, 3) + size(&mut b.items));
+    let mut q: Vec<i64> = vec![1, 1];
+    println!("{}", pick(true, &mut q) + size(&mut q) - 4);
+    let mut z: Vec<i64> = Vec::new();
+    println!("{}", size(&mut z) * size(&mut z));
+}

@@ -1,0 +1,10 @@
+// v4.12.1: the pattern borrows from `w` during the whole `match`.
+fn main() {
+    let mut w: Vec<i64> = vec![1];
+    match &w[0] {
+        q => {
+            w.push(3);
+            println!("{}", *q);
+        },
+    }
+}

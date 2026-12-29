@@ -199,6 +199,14 @@ fn main() -> i32 {
     // Synthetic valid cases.
     if expect_ok("tests/reborrow_args.fer".to_string(), "v412-reborrow-args") { passed += 1; } else { failed += 1; }
     if expect_borrow_err("tests/ownership_errors/index_loan_through_ref.fer".to_string(), "cannot borrow `v` as mutable because it is also borrowed as immutable (borrowed at line 6)", 7, "v412-index-loan-through-ref") { passed += 1; } else { failed += 1; }
+    // v4.12.1: borrows that end with the call, and the ones that do not.
+    if expect_ok("tests/borrow_ends_with_call.fer".to_string(), "v4121-borrow-ends-with-call") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_nested_block_push.fer".to_string(), "cannot assign to `x` because it is borrowed", 8, "v4121-nested-block-push") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_nested_block_assign.fer".to_string(), "cannot assign to `x` because it is borrowed", 9, "v4121-nested-block-assign") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_match_ref_push.fer".to_string(), "cannot assign to `w` because it is borrowed", 6, "v4121-match-ref-push") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_two_mut_args.fer".to_string(), "cannot borrow `x` as mutable more than once at a time (first borrowed at line 8)", 8, "v4121-two-mut-args") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_guard_two_locks.fer".to_string(), "cannot use `m` because it is mutably borrowed", 9, "v4121-guard-two-locks") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_result_borrows.fer".to_string(), "cannot borrow `v` as mutable because it is also borrowed as immutable (borrowed at line 13)", 13, "v4121-result-borrows") { passed += 1; } else { failed += 1; }
     if expect_ok("ferra-src/borrowck_cases/valid_reborrow.fer".to_string(), "synth-valid-reborrow") { passed += 1; } else { failed += 1; }
     if expect_ok("ferra-src/borrowck_cases/valid_nll.fer".to_string(), "synth-valid-nll") { passed += 1; } else { failed += 1; }
     if expect_ok("ferra-src/borrowck_cases/valid_move_after_last_use.fer".to_string(), "synth-valid-move-after-last-use") { passed += 1; } else { failed += 1; }

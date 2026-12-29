@@ -214,6 +214,11 @@ struct Loan {
     /// its referent.
     freeze: bool,
     line: usize,
+    /// v4.12.1: creation order (`BChecker::next_loan`). A transient
+    /// loan older than the block being checked belongs to an enclosing
+    /// expression that is still being evaluated, so the statements of
+    /// the block must not end it.
+    born: usize,
 }
 
 impl Loan {
@@ -304,6 +309,10 @@ struct BChecker<'a> {
     /// holds the runtime lock (a deadlock, not a borrow error).
     guard_vars: HashSet<VarId>,
     loans: Vec<Loan>,
+    /// v4.12.1: the `born` number of the next loan.
+    next_loan: usize,
+    /// v4.12.1: `next_loan` when the innermost open block was entered.
+    loan_floor: usize,
     /// One set per enclosing loop, collecting the variables used inside
     /// that loop's body so their last use can be bumped to the end of the
     /// loop (see the header note).
@@ -350,6 +359,8 @@ impl<'a> BChecker<'a> {
             last_use: HashMap::new(),
             guard_vars: HashSet::new(),
             loans: Vec::new(),
+            next_loan: 0,
+            loan_floor: 0,
             loop_stack: Vec::new(),
         }
     }
@@ -406,6 +417,8 @@ impl<'a> BChecker<'a> {
             .map(|tp| (tp.name.clone(), tp.bounds.clone()))
             .collect();
         self.loans = Vec::new();
+        self.next_loan = 0;
+        self.loan_floor = 0;
         self.guard_vars = HashSet::new();
         self.loop_stack = Vec::new();
     }
@@ -550,12 +563,25 @@ impl<'a> BChecker<'a> {
             return;
         }
         let seq = self.seq;
+        let floor = self.loan_floor;
         let last_use = &self.last_use;
         self.loans.retain(|loan| match loan.borrower {
             Borrower::Var(v) => last_use.get(&v).map_or(false, |&lu| lu >= seq),
-            Borrower::Transient => false,
+            Borrower::Transient => loan.born < floor,
             Borrower::Escaped => true,
         });
+    }
+
+    /// v4.12.1: end the transient loans created since `mark` (a value of
+    /// `next_loan`) and return them.
+    fn take_transient_since(&mut self, mark: usize) -> Vec<Loan> {
+        let (taken, kept) = std::mem::take(&mut self.loans)
+            .into_iter()
+            .partition(|l| {
+                l.born >= mark && matches!(l.borrower, Borrower::Transient)
+            });
+        self.loans = kept;
+        taken
     }
 
     /// Snapshot of the moved-state of every variable: (moved, the
@@ -2095,6 +2121,8 @@ impl<'a> BChecker<'a> {
             }
         }
         let derived_from = res.intermediates.first().copied();
+        let born = self.next_loan;
+        self.next_loan += 1;
         for (root, path) in &res.roots {
             self.loans.push(Loan {
                 root: *root,
@@ -2104,6 +2132,7 @@ impl<'a> BChecker<'a> {
                 derived_from,
                 freeze: false,
                 line,
+                born,
             });
         }
         // Freeze the intermediates, and propagate any freeze they hold.
@@ -2117,6 +2146,7 @@ impl<'a> BChecker<'a> {
                 derived_from: Some(*id),
                 freeze: true,
                 line,
+                born,
             });
             for loan in &self.loans {
                 if loan.freeze && loan.borrower_as_var() == Some(*id) {
@@ -2128,6 +2158,7 @@ impl<'a> BChecker<'a> {
                         derived_from: Some(*id),
                         freeze: true,
                         line,
+                        born,
                     });
                 }
             }
@@ -2149,19 +2180,25 @@ impl<'a> BChecker<'a> {
         if copy {
             if let Dest::Var(_) | Dest::Escaped = dest {
                 let mut dupes: Vec<Loan> = Vec::new();
+                let born = self.next_loan;
+                self.next_loan += 1;
                 for loan in &self.loans {
                     if loan.borrower_as_var() == Some(from) {
                         let mut l = loan.clone();
                         l.borrower = borrower;
+                        l.born = born;
                         dupes.push(l);
                     }
                 }
                 self.loans.extend(dupes);
             }
         } else {
+            let born = self.next_loan;
+            self.next_loan += 1;
             for loan in &mut self.loans {
                 if loan.borrower_as_var() == Some(from) {
                     loan.borrower = borrower;
+                    loan.born = born;
                 }
             }
         }
@@ -2724,6 +2761,35 @@ fn is_literal_expr(e: &Expr) -> bool {
 /// Is `e` shaped like a place (a variable, a field/index of a place, or
 /// a dereference)? Used to tell "a borrow of a place that does not
 /// resolve (yet)" apart from "a borrow of a temporary".
+/// v4.12.1: an argument that is only a borrow of a variable or of a part
+/// of one (`v`, `&v`, `&mut v.f[i]`): it creates no other temporary (a
+/// lock guard, say) that lives until the end of the statement.
+fn is_plain_borrow(e: &Expr) -> bool {
+    match e {
+        Expr::Unary {
+            op: UnOp::Ref | UnOp::RefMut,
+            expr,
+        } => is_plain_place(expr),
+        e => is_plain_place(e),
+    }
+}
+
+fn is_plain_place(e: &Expr) -> bool {
+    match e {
+        Expr::Ident(_) => true,
+        Expr::Field { base, .. } => is_plain_place(base),
+        Expr::Unary {
+            op: UnOp::Deref,
+            expr,
+        } => is_plain_place(expr),
+        Expr::Index { base, index } => {
+            is_plain_place(base)
+                && matches!(index.as_ref(), Expr::Ident(_) | Expr::Int(..))
+        }
+        _ => false,
+    }
+}
+
 fn is_place_shaped(e: &Expr) -> bool {
     matches!(
         e,
@@ -2767,7 +2833,13 @@ impl<'a> BChecker<'a> {
         escape_ctx: EscapeCtx,
     ) -> Result<(), BorrowError> {
         self.scopes.push(HashMap::new());
+        let floor = std::mem::replace(&mut self.loan_floor, self.next_loan);
         let result = self.check_block_stmts(stmts, dest, value_ctx, escape_ctx);
+        if value_ctx.is_none() {
+            // No value leaves the block: its last statement is over.
+            self.take_transient_since(self.loan_floor);
+        }
+        self.loan_floor = floor;
         let pop = self.pop_scope();
         result.and(pop)
     }
@@ -3377,7 +3449,10 @@ impl<'a> BChecker<'a> {
                 then_branch,
                 else_branch,
             } => {
+                let mark = self.next_loan;
                 self.check_expr(cond, Ctx::Read, Dest::Transient)?;
+                // The condition is a finished value: its borrows end.
+                self.take_transient_since(mark);
                 // v1.1 (DOGFOOD item 1): flow-sensitive moves —
                 // each branch starts from the state before the
                 // `if`, so a move in one branch does not poison a
@@ -3392,6 +3467,9 @@ impl<'a> BChecker<'a> {
                 }
                 branches.push(self.snapshot_moved());
                 self.restore_moved(&before);
+                // Only one branch runs: the `else` branch does not see
+                // the loans of the other one.
+                let then_loans = self.take_transient_since(mark);
                 if let Some(e) = else_branch {
                     if ctx == Ctx::Drop {
                         self.check_expr(e, Ctx::Drop, Dest::Transient)?;
@@ -3403,6 +3481,7 @@ impl<'a> BChecker<'a> {
                     // No `else`: the other path moves nothing.
                     branches.push(before.clone());
                 }
+                self.loans.extend(then_loans);
                 self.join_moved(&before, &branches);
                 Ok(())
             }
@@ -3422,7 +3501,9 @@ impl<'a> BChecker<'a> {
             }
             Expr::While { cond, body } => {
                 self.enter_loop();
+                let mark = self.next_loan;
                 self.check_expr(cond, Ctx::Read, Dest::Transient)?;
+                self.take_transient_since(mark);
                 let r = self.check_block(body, Dest::Transient, None);
                 self.exit_loop();
                 r
@@ -3430,6 +3511,7 @@ impl<'a> BChecker<'a> {
             Expr::For { var, iter, body } => {
                 // The iterator is evaluated once, before the loop.
                 let origins = self.expr_borrow_of(iter);
+                let mark = self.next_loan;
                 self.check_for_iter(iter)?;
                 // The loop variable lives in its own scope (mirroring
                 // the type checker: a scope for the variable, then the
@@ -3475,7 +3557,9 @@ impl<'a> BChecker<'a> {
                 // `v` for the loop; bind the result first instead.)
                 if self.mode == Mode::Check {
                     for loan in &mut self.loans {
-                        if matches!(loan.borrower, Borrower::Transient) {
+                        if loan.born >= mark
+                            && matches!(loan.borrower, Borrower::Transient)
+                        {
                             loan.borrower = Borrower::Var(id);
                         }
                     }
@@ -3488,6 +3572,7 @@ impl<'a> BChecker<'a> {
             }
             Expr::Match { scrutinee, arms } => {
                 let scrut_origins = self.expr_borrow_of(scrutinee);
+                let mark = self.next_loan;
                 self.check_expr(scrutinee, Ctx::Read, Dest::Transient)?;
                 if self.mode == Mode::Check {
                     self.check_match_bindings(scrutinee, arms)?;
@@ -3497,7 +3582,16 @@ impl<'a> BChecker<'a> {
                 // starts from the state before the `match`.
                 let before = self.snapshot_moved();
                 let mut branches = Vec::new();
+                // The scrutinee's borrows last for the whole `match`
+                // when its value holds a reference (the patterns bind
+                // into it). Otherwise a block arm starts without them.
+                let scrut_loans = self.take_transient_since(mark);
+                let scrut_ref = contains_ref(&scrut_ty);
+                let mut arm_loans: Vec<Loan> = Vec::new();
                 for arm in arms {
+                    if scrut_ref || !matches!(arm.body, Expr::Block(_)) {
+                        self.loans.extend(scrut_loans.iter().cloned());
+                    }
                     self.restore_moved(&before);
                     self.scopes.push(HashMap::new());
                     self.bind_pattern(&arm.pattern, &scrut_ty, &scrut_origins)?;
@@ -3509,7 +3603,10 @@ impl<'a> BChecker<'a> {
                     let pop = self.pop_scope();
                     r.and(pop)?;
                     branches.push(self.snapshot_moved());
+                    // Only one arm runs (see `if`).
+                    arm_loans.extend(self.take_transient_since(mark));
                 }
+                self.loans.extend(arm_loans);
                 self.join_moved(&before, &branches);
                 Ok(())
             }
@@ -3982,6 +4079,41 @@ impl<'a> BChecker<'a> {
         }
     }
 
+    /// v4.12.1: whether no borrow passed to the free function `name` can
+    /// outlive the call: neither the result nor anything reachable from
+    /// a parameter can hold a reference (or a lock guard).
+    fn call_ends_borrows(&self, name: &str) -> bool {
+        let Some(sig) = self.info.fns.get(name) else {
+            return false;
+        };
+        self.holds_no_borrow(&sig.ret)
+            && sig.params.iter().all(|(_, t)| match t {
+                Ty::Ref { inner, .. } => self.holds_no_borrow(inner),
+                t => self.holds_no_borrow(t),
+            })
+    }
+
+    /// v4.12.1: a type whose values certainly hold no reference and no
+    /// lock guard. A type parameter may stand for `&T`, and `dyn` /
+    /// `impl` / `fn` hide what they hold: all of those answer no.
+    fn holds_no_borrow(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char | Ty::Unit
+            | Ty::Str | Ty::String => true,
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) => {
+                self.holds_no_borrow(t)
+            }
+            Ty::Tuple(ts) => ts.iter().all(|t| self.holds_no_borrow(t)),
+            Ty::Named(n, ts) => {
+                (matches!(n.as_str(), "Option" | "Result" | "HashMap")
+                    || self.info.structs.contains_key(n)
+                    || self.info.enums.contains_key(n))
+                    && ts.iter().all(|t| self.holds_no_borrow(t))
+            }
+            _ => false,
+        }
+    }
+
     /// v4.12: a call argument. A `&mut T` variable passed where the
     /// parameter is a reference is reborrowed for the call, exactly
     /// as if `&mut *v` (or `&*v` for a `&T` parameter) had been
@@ -4192,9 +4324,22 @@ impl<'a> BChecker<'a> {
                 }
             }
             let params = self.reborrow_params(name);
+            let ends = self.call_ends_borrows(name);
+            let mut ended: Vec<(usize, usize)> = Vec::new();
             for (i, arg) in args.iter().enumerate() {
+                let mark = self.next_loan;
                 self.check_call_arg(arg, params.get(i))?;
+                if ends && is_plain_borrow(arg) {
+                    ended.push((mark, self.next_loan));
+                }
             }
+            // v4.12.1: the call is over and kept none of its arguments,
+            // so their borrows end here, not with the statement:
+            // `size(&mut v) + size(&mut v)`.
+            self.loans.retain(|l| {
+                !matches!(l.borrower, Borrower::Transient)
+                    || !ended.iter().any(|&(a, b)| l.born >= a && l.born < b)
+            });
             return Ok(());
         }
         // Phase 5b: `v.push(x)` mutates the Vec in place (it may
@@ -5555,6 +5700,12 @@ fn run(v: &mut Vec<i64>) { let a = pick(v); let b = pick(v); a.push(1); b.push(1
             ("tests/ownership_errors/slice_use_after_move.fer", "use of moved value `s`"),
             ("tests/ownership_errors/return_slice_of_vec.fer", "cannot return a reference into `v`"),
             ("tests/ownership_errors/index_loan_through_ref.fer", "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+            ("ferra-src/borrowck_cases/err_nested_block_push.fer", "cannot assign to `x` because it is borrowed"),
+            ("ferra-src/borrowck_cases/err_nested_block_assign.fer", "cannot assign to `x` because it is borrowed"),
+            ("ferra-src/borrowck_cases/err_match_ref_push.fer", "cannot assign to `w` because it is borrowed"),
+            ("ferra-src/borrowck_cases/err_two_mut_args.fer", "cannot borrow `x` as mutable more than once"),
+            ("ferra-src/borrowck_cases/err_guard_two_locks.fer", "cannot use `m` because it is mutably borrowed"),
+            ("ferra-src/borrowck_cases/err_result_borrows.fer", "cannot borrow `v` as mutable because it is also borrowed as immutable"),
         ] {
             match borrowcheck_file(path) {
                 Ok(()) => panic!("{path} should fail to borrowcheck"),

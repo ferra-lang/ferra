@@ -1,0 +1,10 @@
+// v4.12.1: the guard made by the first argument lives until the end
+// of the statement; a second lock would wait for itself.
+fn add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+fn main() {
+    let m = Mutex::new(1i64);
+    println!("{}", add(*m.lock(), 1) + *m.lock());
+}

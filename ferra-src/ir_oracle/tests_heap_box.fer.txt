@@ -396,200 +396,163 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t206 = &t60[t203] (vec)
     t207 = *t206
     t208 = t205 + t207
-    t209 = call ferra_string_from_char(t208)
-    t210 = call ferra_str_concat(t194, t209)
-    drop[String] t209
-    drop[String] t194
-    t194 = t210
-    t211 = 0
-    t212 = 1
-    t213 = t203 + t212
-    t203 = t213
+    t209 = call ferra_str_append_byte(t194, t208)
+    t194 = t209
+    t210 = 0
+    t211 = 1
+    t212 = t203 + t211
+    t203 = t212
     jump L52
   L53:
-    t214 = 0
-    t215 = t181 > t44
-    jump L54 if !t215
-    t216 = 46
-    t217 = call ferra_string_from_char(t216)
-    t218 = call ferra_str_concat(t194, t217)
-    drop[String] t217
-    drop[String] t194
-    t194 = t218
-    t219 = 0
-    t220 = 1
-    t221 = t44 + t220
-    t222 = t221
+    t213 = 0
+    t214 = t181 > t44
+    jump L54 if !t214
+    t215 = 46
+    t216 = call ferra_str_append_byte(t194, t215)
+    t194 = t216
+    t217 = 0
+    t218 = 1
+    t219 = t44 + t218
+    t220 = t219
   L56:
-    t223 = t222 <= t181
-    jump L57 if !t223
-    t224 = 48
-    t225 = &t60[t222] (vec)
-    t226 = *t225
-    t227 = t224 + t226
-    t228 = call ferra_string_from_char(t227)
-    t229 = call ferra_str_concat(t194, t228)
-    drop[String] t228
-    drop[String] t194
-    t194 = t229
-    t230 = 0
-    t231 = 1
-    t232 = t222 + t231
-    t222 = t232
+    t221 = t220 <= t181
+    jump L57 if !t221
+    t222 = 48
+    t223 = &t60[t220] (vec)
+    t224 = *t223
+    t225 = t222 + t224
+    t226 = call ferra_str_append_byte(t194, t225)
+    t194 = t226
+    t227 = 0
+    t228 = 1
+    t229 = t220 + t228
+    t220 = t229
     jump L56
   L57:
-    t233 = 0
+    t230 = 0
     jump L55
   L54:
   L55:
-    t234 = 0
+    t231 = 0
     jump L51
   L50:
-    t235 = 48
-    t236 = call ferra_string_from_char(t235)
-    t237 = call ferra_str_concat(t194, t236)
-    drop[String] t236
-    drop[String] t194
-    t194 = t237
-    t238 = 0
-    t239 = 46
-    t240 = call ferra_string_from_char(t239)
-    t241 = call ferra_str_concat(t194, t240)
-    drop[String] t240
-    drop[String] t194
-    t194 = t241
-    t242 = 0
-    t243 = 1
-    t244 = t44 + t243
-    t245 = t244
+    t232 = 48
+    t233 = call ferra_str_append_byte(t194, t232)
+    t194 = t233
+    t234 = 0
+    t235 = 46
+    t236 = call ferra_str_append_byte(t194, t235)
+    t194 = t236
+    t237 = 0
+    t238 = 1
+    t239 = t44 + t238
+    t240 = t239
   L58:
-    t246 = 0
-    t247 = t245 < t246
-    jump L59 if !t247
-    t248 = 48
-    t249 = call ferra_string_from_char(t248)
-    t250 = call ferra_str_concat(t194, t249)
-    drop[String] t249
-    drop[String] t194
-    t194 = t250
-    t251 = 0
-    t252 = 1
-    t253 = t245 + t252
-    t245 = t253
+    t241 = 0
+    t242 = t240 < t241
+    jump L59 if !t242
+    t243 = 48
+    t244 = call ferra_str_append_byte(t194, t243)
+    t194 = t244
+    t245 = 0
+    t246 = 1
+    t247 = t240 + t246
+    t240 = t247
     jump L58
   L59:
-    t254 = 0
-    t255 = 0
-    t256 = t255
+    t248 = 0
+    t249 = 0
+    t250 = t249
   L60:
-    t257 = t256 <= t181
-    jump L61 if !t257
-    t258 = 48
-    t259 = &t60[t256] (vec)
-    t260 = *t259
-    t261 = t258 + t260
-    t262 = call ferra_string_from_char(t261)
-    t263 = call ferra_str_concat(t194, t262)
-    drop[String] t262
-    drop[String] t194
-    t194 = t263
-    t264 = 0
-    t265 = 1
-    t266 = t256 + t265
-    t256 = t266
+    t251 = t250 <= t181
+    jump L61 if !t251
+    t252 = 48
+    t253 = &t60[t250] (vec)
+    t254 = *t253
+    t255 = t252 + t254
+    t256 = call ferra_str_append_byte(t194, t255)
+    t194 = t256
+    t257 = 0
+    t258 = 1
+    t259 = t250 + t258
+    t250 = t259
     jump L60
   L61:
-    t267 = 0
+    t260 = 0
   L51:
-    t268 = 0
+    t261 = 0
     jump L49
   L48:
-    t269 = 48
-    t270 = 0
-    t271 = &t60[t270] (vec)
-    t272 = *t271
-    t273 = t269 + t272
-    t274 = call ferra_string_from_char(t273)
-    t275 = call ferra_str_concat(t194, t274)
-    drop[String] t274
-    drop[String] t194
-    t194 = t275
-    t276 = 0
-    t277 = 0
-    t278 = t181 > t277
-    jump L62 if !t278
-    t279 = 46
-    t280 = call ferra_string_from_char(t279)
-    t281 = call ferra_str_concat(t194, t280)
-    drop[String] t280
-    drop[String] t194
+    t262 = 48
+    t263 = 0
+    t264 = &t60[t263] (vec)
+    t265 = *t264
+    t266 = t262 + t265
+    t267 = call ferra_str_append_byte(t194, t266)
+    t194 = t267
+    t268 = 0
+    t269 = 0
+    t270 = t181 > t269
+    jump L62 if !t270
+    t271 = 46
+    t272 = call ferra_str_append_byte(t194, t271)
+    t194 = t272
+    t273 = 0
+    t274 = 1
+    t275 = t274
+  L64:
+    t276 = t275 <= t181
+    jump L65 if !t276
+    t277 = 48
+    t278 = &t60[t275] (vec)
+    t279 = *t278
+    t280 = t277 + t279
+    t281 = call ferra_str_append_byte(t194, t280)
     t194 = t281
     t282 = 0
     t283 = 1
-    t284 = t283
-  L64:
-    t285 = t284 <= t181
-    jump L65 if !t285
-    t286 = 48
-    t287 = &t60[t284] (vec)
-    t288 = *t287
-    t289 = t286 + t288
-    t290 = call ferra_string_from_char(t289)
-    t291 = call ferra_str_concat(t194, t290)
-    drop[String] t290
-    drop[String] t194
-    t194 = t291
-    t292 = 0
-    t293 = 1
-    t294 = t284 + t293
-    t284 = t294
+    t284 = t275 + t283
+    t275 = t284
     jump L64
   L65:
-    t295 = 0
+    t285 = 0
     jump L63
   L62:
   L63:
-    t296 = 0
-    t297 = 101
-    t298 = call ferra_string_from_char(t297)
-    t299 = call ferra_str_concat(t194, t298)
-    drop[String] t298
-    drop[String] t194
-    t194 = t299
-    t300 = 0
-    t301 = 0
-    t302 = t44 >= t301
-    jump L66 if !t302
-    t303 = 43
-    t304 = call ferra_string_from_char(t303)
-    t305 = call ferra_str_concat(t194, t304)
-    drop[String] t304
-    drop[String] t194
-    t194 = t305
-    t306 = 0
+    t286 = 0
+    t287 = 101
+    t288 = call ferra_str_append_byte(t194, t287)
+    t194 = t288
+    t289 = 0
+    t290 = 0
+    t291 = t44 >= t290
+    jump L66 if !t291
+    t292 = 43
+    t293 = call ferra_str_append_byte(t194, t292)
+    t194 = t293
+    t294 = 0
     jump L67
   L66:
   L67:
-    t307 = 0
-    t308 = call ferra_int_to_string(t44)
-    t309 = t308
-    t310 = call ferra_str_concat(t194, t309)
-    drop[String] t194
-    t194 = t310
-    t311 = 0
-    drop[String] t309
-    t312 = 0
+    t295 = 0
+    t296 = call ferra_int_to_string(t44)
+    t297 = t296
+    t298 = call ferra_str_append(t194, t297)
+    t194 = t298
+    t299 = 0
+    drop[String] t297
+    t300 = 0
   L49:
-    t313 = 0
-    t314 = call ferra_str_concat(t21, t194)
+    t301 = 0
+    t302 = call ferra_str_concat(t21, t194)
     drop[String] t194
     drop[Vec] t60
     drop[String] t21
-    return t314
+    return t302
     drop[String] t194
     drop[Vec] t60
     drop[String] t21
-    t315 = 0
-    return t315
+    t303 = 0
+    return t303
 
 ok: parsed 2 items, typechecked ok, borrowchecked ok

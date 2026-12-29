@@ -1,0 +1,9 @@
+// v4.12.1: `&x[0]` is still a pending argument while the block runs.
+fn add(a: &i64, b: i64) -> i64 {
+    return *a + b;
+}
+
+fn main() {
+    let mut x: Vec<i64> = vec![5];
+    println!("{}", add(&x[0], { let k = 1i64; x.push(k); k }));
+}

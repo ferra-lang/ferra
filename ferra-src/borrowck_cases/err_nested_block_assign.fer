@@ -1,0 +1,10 @@
+// v4.12.1: `x` is assigned while `&mut x` is a pending argument.
+fn put(a: &mut i64, b: i64) -> i64 {
+    *a = 1;
+    return *a + b;
+}
+
+fn main() {
+    let mut x: i64 = 0;
+    println!("{}", put(&mut x, { let k = 1i64; x = 7; k }));
+}

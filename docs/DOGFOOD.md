@@ -496,14 +496,34 @@ Fixture: `tests/reborrow_args.fer`. Two unsound programs found on the
 way are now rejected (`index_loan_through_ref.fer`,
 `shared_ref_for_mut_generic.fer`).
 
-## 17. (Low) Loans of call arguments last until the end of the statement (2026-12-29) — OPEN
+## 17. (Low) Loans of call arguments last until the end of the statement (2026-12-29) — FIXED (v4.12.1)
 
 `size(v) + size(v)` with `v: &mut Vec<i64>`, and
 `println!("{} {}", run(&mut v), v.len())`, are rejected; Rust accepts
-the first. Workaround: bind the first call with `let`.
+the first. Workaround in 4.12.0: bind the first call with `let`.
+
+**Fixed in v4.12.1** (both compilers), `docs/design/V4.12.md` §10. The
+same work found and fixed a soundness bug: a block inside a call's
+arguments could change a variable the call had already borrowed.
 
 ## 18. (High) Building a program that reassigns a reference never ends (2026-12-29) — FIXED (v4.12)
 
 `let mut m = &mut a; m = &mut b;` looped forever in the optimiser of
 both compilers. See `docs/design/V4.12.md` §7; fixture
 `tests/ref_reassigned.fer`.
+
+## 19. (High) Two ways to change a value while a reference to it lives (2026-12-30) — OPEN
+
+Both compilers accept these; Rust rejects them.
+
+```ferra
+fn put(v: &mut Vec<&i64>, x: &i64) { v.push(x); }
+put(&mut v, &x); x = 6;          // v[0] still points at x
+
+fn id<T>(x: T) -> T { return x; }
+let r = id(&x); x = 6;           // r still points at x
+```
+
+The checker ties a result to its arguments only when the return type
+shows a reference, and never ties one argument to another. A fix needs
+the borrow relation between parameters in function signatures.

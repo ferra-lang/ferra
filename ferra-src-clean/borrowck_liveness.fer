@@ -106,7 +106,12 @@ pub const BC_LOAN_LEN: i32 = 14;
 // unit (a closure body restarts it at 0 under its own
 // `fn#closure{id}` vartypes key, while var ids keep counting).
 pub const BC_ORDINAL: i32 = 15;
-pub const BC_NSLOTS: i32 = 16;
+// v4.12.1: the `born` number of the next loan, and its value
+// when the innermost open block was entered (see
+// `bc_kill_dead_loans`).
+pub const BC_NEXT_LOAN: i32 = 16;
+pub const BC_LOAN_FLOOR: i32 = 17;
+pub const BC_NSLOTS: i32 = 18;
 
 // Modes: 0 = Analyze (use analysis, never errors), 1 = Check.
 pub const BC_ANALYZE: i32 = 0;
@@ -152,6 +157,8 @@ pub fn bc_state_new() -> Vec<i32> {
     bc.push(1);
     bc.push(1);
     bc.push(1);
+    bc.push(0);
+    bc.push(0);
     bc.push(0);
     bc.push(0);
     bc.push(0);

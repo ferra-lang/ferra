@@ -1,4 +1,4 @@
-# Port record — v4.12.0 borrow and typing changes in the Ferra-written compiler
+# Port record — v4.12 borrow and typing changes in the Ferra-written compiler
 
 > 2026-12-29. Local commits on `ergonomics-4.12`, not pushed, not
 > released. Design: `docs/design/V4.12.md`.
@@ -28,3 +28,18 @@ self-hosted compiler behaves the same but runs slower.
   `test_parser` (1) and `test_driver` (5) have failures that 4.11.0
   has too. `test_codegen` used to hang on the loop fixed in §7; it now
   finishes, with 19 passed, 1 documented difference, 0 failed.
+
+## v4.12.1 (2026-12-30)
+
+Design §10 is ported (`borrowck_liveness.fer`, `borrowck_borrowck.fer`):
+same messages and lines as the Rust checker on every new fixture.
+Measured on Linux:
+
+- `cargo test`: 584 unit tests and all integration suites pass.
+- stage2 == stage3 byte-identical, 7,076,064 bytes; gates as above.
+- All 16 driver suites pass; `test_ir` 22 passed, 1 documented
+  difference. The earlier failures were: `fmt` put a space in `fn(..)`
+  types (`fmt_fmt.fer`), stale IR snapshots (regenerated with
+  `FERRA_NO_OPT=1`), and out-of-date expected texts in `test_parser`
+  and `test_driver`.
+- `check_codegen_outputs.sh`: 16 matched, 0 mismatched.
