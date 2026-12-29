@@ -4170,6 +4170,45 @@ mod tests {
     }
 
     #[test]
+    fn e2e_regalloc_operands() {
+        // v4.12: constant operands, fused index loads/stores and the
+        // call-free registers; values checked against Python.
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/regalloc_operands.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "8 2 3000 303 -126 4099 85 0\n\
+             2 8 -3000 297 -132 4349 -91 15\n\
+             1000000012 -1000000002 1000000007000 1000000307 999999878 4103 8000000117 0\n\
+             1010000020234\n\
+             8 1 2 1\n\
+             17 0 0 17\n\
+             2 3 -4 1\n\
+             -8 -1 -2 -1\n\
+             -17 0 0 -17\n\
+             -2 -3 4 -1\n\
+             -4 0 -1 0\n\
+             -8 0 0 -8\n\
+             -1 -1 2 0\n\
+             0 0 0 0\n\
+             0 0 0 0\n\
+             0 0 0 0\n\
+             -4611686018427387903 -1 -1152921504606846975 -7\n\
+             -9223372036854775807 0 -9007199254740991 -1023\n\
+             -1317624576693539401 0 2305843009213693951 -3\n\
+             35 26 44 172 492\n\
+             5776651087\n\
+             6345906282404892537\n\
+             9 46037\n\
+             199\n\
+             9126537665088\n\
+             70000 69995\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
     fn e2e_deref_string_eq() {
         // Regression: `*t` on `t: &String` / `&mut String` is the
         // heap pointer itself (a `&str` view). It used to load
