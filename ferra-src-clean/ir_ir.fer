@@ -2085,10 +2085,57 @@ pub struct IrProgram {
     dyn_vt_kinds: Vec<i32>,
     dyn_vt_fns: Vec<String>,
     dyn_vt_fns_meta: Vec<i32>,
+    // Runs of consecutive temps allocated together (arrays,
+    // structs, tuples, SIMD vectors: reached through a pointer
+    // to the first slot, so they must stay in memory). Mirrors
+    // `IrFn::multi`. Packed by `ir_multi_pack`: `nfns + 1`
+    // offsets, then `[base, n]` pairs grouped by function.
+    // Empty = not recorded (hand-built programs).
+    fn_multi: Vec<i32>,
 }
 
-pub fn ir_program_new(fn_names: Vec<String>, fn_meta: Vec<i32>, fnch: Vec<i32>, fn_strs: Vec<String>, ins: Vec<i32>, ich: Vec<i32>, call_names: Vec<String>, irt: Vec<i32>, irch: Vec<i32>, iss: Vec<String>, strs: Vec<String>, asm_strs: Vec<String>, dyn_vt_traits: Vec<String>, dyn_vt_mangles: Vec<String>, dyn_vt_kinds: Vec<i32>, dyn_vt_fns: Vec<String>, dyn_vt_fns_meta: Vec<i32>) -> IrProgram {
-    return IrProgram { fn_names: fn_names, fn_meta: fn_meta, fnch: fnch, fn_strs: fn_strs, ins: ins, ich: ich, call_names: call_names, irt: irt, irch: irch, iss: iss, strs: strs, asm_strs: asm_strs, dyn_vt_traits: dyn_vt_traits, dyn_vt_mangles: dyn_vt_mangles, dyn_vt_kinds: dyn_vt_kinds, dyn_vt_fns: dyn_vt_fns, dyn_vt_fns_meta: dyn_vt_fns_meta };
+// Pack `[fn, base, n]` triples into the `fn_multi` layout.
+pub fn ir_multi_pack(triples: &Vec<i32>, nfns: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut fill: Vec<i32> = Vec::new();
+    let mut f = 0;
+    while f <= nfns {
+        out.push(0);
+        fill.push(0);
+        f += 1;
+    }
+    let mut i = 0;
+    while i < triples.len() {
+        fill[triples[i]] += 2;
+        i += 3;
+    }
+    let mut at = nfns + 1;
+    f = 0;
+    while f <= nfns {
+        out[f] = at;
+        at += fill[f];
+        fill[f] = out[f];
+        f += 1;
+    }
+    i = 0;
+    while i < triples.len() {
+        out.push(0);
+        out.push(0);
+        i += 3;
+    }
+    i = 0;
+    while i < triples.len() {
+        let p = fill[triples[i]];
+        out[p] = triples[i + 1];
+        out[p + 1] = triples[i + 2];
+        fill[triples[i]] = p + 2;
+        i += 3;
+    }
+    return out;
+}
+
+pub fn ir_program_new(fn_names: Vec<String>, fn_meta: Vec<i32>, fnch: Vec<i32>, fn_strs: Vec<String>, ins: Vec<i32>, ich: Vec<i32>, call_names: Vec<String>, irt: Vec<i32>, irch: Vec<i32>, iss: Vec<String>, strs: Vec<String>, asm_strs: Vec<String>, dyn_vt_traits: Vec<String>, dyn_vt_mangles: Vec<String>, dyn_vt_kinds: Vec<i32>, dyn_vt_fns: Vec<String>, dyn_vt_fns_meta: Vec<i32>, fn_multi: Vec<i32>) -> IrProgram {
+    return IrProgram { fn_names: fn_names, fn_meta: fn_meta, fnch: fnch, fn_strs: fn_strs, ins: ins, ich: ich, call_names: call_names, irt: irt, irch: irch, iss: iss, strs: strs, asm_strs: asm_strs, dyn_vt_traits: dyn_vt_traits, dyn_vt_mangles: dyn_vt_mangles, dyn_vt_kinds: dyn_vt_kinds, dyn_vt_fns: dyn_vt_fns, dyn_vt_fns_meta: dyn_vt_fns_meta, fn_multi: fn_multi };
 }
 
 // v3.1.0: split the asm strings (templates, register names,

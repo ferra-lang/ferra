@@ -4198,6 +4198,16 @@ mod tests {
     }
 
     #[test]
+    fn e2e_regalloc_asm_functions_save_registers() {
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/regalloc_asm_named.fer");
+        assert_eq!((stdout.as_str(), code), ("378\n", 0), "{stderr}");
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/regalloc_asm_scratch.fer");
+        assert_eq!((stdout.as_str(), code), ("65 65\n67 67\n", 0), "{stderr}");
+    }
+
+    #[test]
     fn e2e_regalloc_operands() {
         // v4.12: constant operands, fused index loads/stores and the
         // call-free registers; values checked against Python.

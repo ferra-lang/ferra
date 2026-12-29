@@ -1,0 +1,43 @@
+// An asm operand names RBX; the callers keep loop values there.
+// `pass` is recursive so it is not inlined into `chain`.
+fn named(a: i64) -> i64 {
+    let mut z: i64 = 0;
+    while z < 1 {
+        z = z + 1;
+    }
+    let mut o: i64 = 0;
+    unsafe {
+        asm!("mov rbx, rcx\nadd rbx, rcx", in ("rcx") a, out("rbx") o);
+    }
+    return o;
+}
+
+fn pass(a: i64) -> i64 {
+    let mut z: i64 = 0;
+    while z < 1 {
+        z = z + 1;
+    }
+    if a > 100 {
+        return pass(a - 1);
+    }
+    return named(a) + 1;
+}
+
+fn chain(n: i64) -> i64 {
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let mut j: i64 = 0;
+        while j < n {
+            s = s + pass(j) * i + j;
+            s = s + (s & 7) - (i & 3) + (j & n);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() {
+    println!("{}", chain(5));
+}

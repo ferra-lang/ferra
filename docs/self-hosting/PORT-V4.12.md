@@ -13,9 +13,8 @@ counterparts in `test_typecheck.fer` and `test_borrowck.fer`.
 
 ## What was not ported
 
-Design §8 (code speed) is a deliberate exception, as in V4.9 §11: it
-lives only in the Rust ELF/PE emitter. A program built by the
-self-hosted compiler behaves the same but runs slower.
+In 4.12.0 and 4.12.1, design §8 (code speed) lived only in the Rust
+ELF/PE emitter. It is ported in v4.12.2, below.
 
 ## Verification
 
@@ -43,3 +42,20 @@ Measured on Linux:
   `FERRA_NO_OPT=1`), and out-of-date expected texts in `test_parser`
   and `test_driver`.
 - `check_codegen_outputs.sh`: 16 matched, 0 mismatched.
+
+## v4.12.2 (2026-12-30)
+
+Design §8 and V4.9 §11 are ported (design §12), Linux target. Measured
+on Linux:
+
+- `cargo test`: 585 unit tests and all integration suites pass.
+- stage2 == stage3 byte-identical, 4,224,192 bytes; gates as above.
+- Every program in `tests/` and `examples/` that the Rust compiler
+  builds on its own (141), built by both compilers: same stdout, stderr
+  and exit code. 6 of them (servers and freestanding cases) hit the time
+  limit under both, so only their first seconds were compared.
+- All 16 driver suites pass; `check_codegen_outputs.sh`: 16 matched,
+  0 mismatched.
+
+Not ported: the `FERRA_NO_REGALLOC`, `FERRA_NO_PEEPHOLE` and
+`FERRA_NO_OPT` switches.

@@ -1,7 +1,8 @@
 //! Linear-scan register allocation for scalar temps, used by the
-//! direct ELF/PE emitter only (`elf.rs`). Rust-only by design: the
-//! other emitters (`--emit-asm`, arm64, the Ferra-in-Ferra one) keep
-//! one stack slot per temp. `FERRA_NO_REGALLOC=1` turns it off.
+//! direct ELF/PE emitter (`elf.rs`). Ported to the Ferra-written
+//! compiler in `ferra-src-clean/codegen_regalloc.fer` (Linux target);
+//! `--emit-asm` and arm64 keep one stack slot per temp.
+//! `FERRA_NO_REGALLOC=1` turns it off (this compiler only).
 //!
 //! A temp is *pinned* (stays in its stack slot) when some
 //! instruction reaches it through memory: an `AddrOf` source, an
@@ -362,7 +363,8 @@ fn pinned_temps(f: &IrFn) -> Vec<bool> {
 }
 
 /// Build the allocation for `f`, or `None` when it is not worth it
-/// (or not safe: inline asm, huge function).
+/// (or not safe: inline asm, huge function). A function with asm
+/// saves all of `REGS` instead (`emit_fn`).
 pub fn plan(f: &IrFn, sc: &Shortcuts, preserving: &dyn Fn(&str) -> bool) -> Option<Plan> {
     let n = f.ntemps as usize;
     let ni = f.instrs.len();

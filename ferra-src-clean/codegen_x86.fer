@@ -88,7 +88,10 @@ pub const X86_CC_JBE: i32 = 134;
 pub const X86_CC_JA: i32 = 135;
 pub const X86_CC_JS: i32 = 136;
 pub const X86_CC_JNS: i32 = 137;
+pub const X86_CC_JL: i32 = 140;
+pub const X86_CC_JGE: i32 = 141;
 pub const X86_CC_JLE: i32 = 142;
+pub const X86_CC_JG: i32 = 143;
 
 // ---------- target layout (mirrors `src/elf.rs`) ----------
 
@@ -139,6 +142,21 @@ pub fn x86_modrm(mode: i32, reg: i32, rm: i32) -> i32 {
     return (mode * 64) + ((reg & 7) * 8) + (rm & 7);
 }
 
+// `[addr]` without displacement: R12 as a base needs a SIB
+// byte, R13 (like RBP) an explicit zero displacement.
+// Mirrors `modrm_indirect` in `src/elf.rs`.
+pub fn x86_modrm_indirect(code: &mut Vec<i32>, reg: i32, addr: i32) {
+    if (addr & 7) == 4 {
+        x86_b(&mut *code, x86_modrm(0, reg, addr));
+        x86_b(&mut *code, 36);
+    } else if (addr & 7) == 5 {
+        x86_b(&mut *code, x86_modrm(1, reg, addr));
+        x86_b(&mut *code, 0);
+    } else {
+        x86_b(&mut *code, x86_modrm(0, reg, addr));
+    }
+}
+
 // v3.1.0: load `width` bits from the memory at the address
 // in `addr_reg` into `dest_reg` (used by `emit_asm_block`
 // for `inout` operands). Mirrors `load_mem_to_reg` in
@@ -160,7 +178,7 @@ pub fn x86_load_mem_to_reg(code: &mut Vec<i32>, addr_reg: i32, dest_reg: i32, wi
         }
         x86_b(&mut *code, x86_rex(0, r, b));
         x86_b(&mut *code, 139);
-        x86_b(&mut *code, x86_modrm(0, dest_reg, addr_reg));
+        x86_modrm_indirect(&mut *code, dest_reg, addr_reg);
     } else {
         x86_mem_base(&mut *code, 139, -1, dest_reg, addr_reg, 0);
     }
@@ -181,20 +199,20 @@ pub fn x86_store_reg_to_mem(code: &mut Vec<i32>, addr_reg: i32, src_reg: i32, wi
     if width == 8 {
         x86_b(&mut *code, x86_rex(0, r, b));
         x86_b(&mut *code, 136);
-        x86_b(&mut *code, x86_modrm(0, src_reg, addr_reg));
+        x86_modrm_indirect(&mut *code, src_reg, addr_reg);
     } else if width == 16 {
         x86_b(&mut *code, 102);
         x86_b(&mut *code, x86_rex(0, r, b));
         x86_b(&mut *code, 137);
-        x86_b(&mut *code, x86_modrm(0, src_reg, addr_reg));
+        x86_modrm_indirect(&mut *code, src_reg, addr_reg);
     } else if width == 32 {
         x86_b(&mut *code, x86_rex(0, r, b));
         x86_b(&mut *code, 137);
-        x86_b(&mut *code, x86_modrm(0, src_reg, addr_reg));
+        x86_modrm_indirect(&mut *code, src_reg, addr_reg);
     } else {
         x86_b(&mut *code, x86_rex(1, r, b));
         x86_b(&mut *code, 137);
-        x86_b(&mut *code, x86_modrm(0, src_reg, addr_reg));
+        x86_modrm_indirect(&mut *code, src_reg, addr_reg);
     }
 }
 
@@ -647,8 +665,8 @@ pub fn x86_mem_rbp(code: &mut Vec<i32>, op1: i32, op2: i32, reg: i32, disp: i32)
 }
 
 // `opcode /r` with a `[base+disp]` memory operand (`base` is
-// never rsp or rbp here, so no SIB is needed). `reg` is the
-// reg field.
+// never rsp or rbp here). r12 shares rsp's r/m encoding, so
+// it needs the "no index" SIB byte. `reg` is the reg field.
 pub fn x86_mem_base(code: &mut Vec<i32>, op1: i32, op2: i32, reg: i32, base: i32, disp: i32) {
     let mut r = 0;
     if reg >= 8 {
@@ -663,21 +681,100 @@ pub fn x86_mem_base(code: &mut Vec<i32>, op1: i32, op2: i32, reg: i32, base: i32
     if op2 >= 0 {
         x86_b(&mut *code, op2);
     }
-    if disp == 0 && (base & 7) == 5 {
-        // mod=00 with rm=101 is RIP-relative addressing, not
-        // `[r13]` — r13 (like rbp) has no no-displacement
-        // encoding, so use a disp8 of 0 instead (mirrors
-        // `mem_base` in `src/elf.rs`).
-        x86_b(&mut *code, x86_modrm(1, reg, base));
-        x86_b(&mut *code, 0);
-    } else if disp == 0 {
-        x86_b(&mut *code, x86_modrm(0, reg, base));
+    // mod=00 with rm=101 is RIP-relative addressing, not
+    // `[r13]` — r13 (like rbp) has no no-displacement
+    // encoding, so it uses a disp8 of 0 instead (mirrors
+    // `mem_base` in `src/elf.rs`).
+    let mut mode = 2;
+    if disp == 0 && (base & 7) != 5 {
+        mode = 0;
     } else if disp >= -128 && disp < 128 {
-        x86_b(&mut *code, x86_modrm(1, reg, base));
+        mode = 1;
+    }
+    x86_b(&mut *code, x86_modrm(mode, reg, base));
+    if (base & 7) == 4 {
+        x86_b(&mut *code, 36);
+    }
+    if mode == 1 {
         x86_b(&mut *code, disp);
-    } else {
-        x86_b(&mut *code, x86_modrm(2, reg, base));
+    }
+    if mode == 2 {
         x86_u32(&mut *code, disp);
+    }
+}
+
+// `opcode /r` with a `[base + index << scale + disp]` operand
+// (`index` is never rsp).
+pub fn x86_mem_sib(code: &mut Vec<i32>, op1: i32, op2: i32, reg: i32, base: i32, index: i32, scale: i32, disp: i32) {
+    let mut r = 0;
+    if reg >= 8 {
+        r = 1;
+    }
+    let mut b = 0;
+    if base >= 8 {
+        b = 1;
+    }
+    let mut rex = x86_rex(1, r, b);
+    if index >= 8 {
+        rex += 2;
+    }
+    x86_b(&mut *code, rex);
+    x86_b(&mut *code, op1);
+    if op2 >= 0 {
+        x86_b(&mut *code, op2);
+    }
+    let mut mode = 2;
+    if disp == 0 && (base & 7) != 5 {
+        mode = 0;
+    } else if disp >= -128 && disp < 128 {
+        mode = 1;
+    }
+    x86_b(&mut *code, x86_modrm(mode, reg, 4));
+    x86_b(&mut *code, (scale * 64) + ((index & 7) * 8) + (base & 7));
+    if mode == 1 {
+        x86_b(&mut *code, disp);
+    }
+    if mode == 2 {
+        x86_u32(&mut *code, disp);
+    }
+}
+
+// `op $imm, %reg` (group 1: ext 0 add, 1 or, 4 and, 5 sub,
+// 6 xor, 7 cmp) with the short encoding when it fits.
+pub fn x86_imm_reg(code: &mut Vec<i32>, ext: i32, reg: i32, imm: i32) {
+    if imm >= -128 && imm < 128 {
+        x86_imm8_reg(&mut *code, ext, reg, imm);
+    } else {
+        x86_reg_op(&mut *code, 129, -1, ext, reg);
+        x86_u32(&mut *code, imm);
+    }
+}
+
+// `cmp $imm, disp(%base)`.
+pub fn x86_cmp_imm_mem(code: &mut Vec<i32>, base: i32, disp: i32, imm: i32) {
+    if imm >= -128 && imm < 128 {
+        x86_mem_base(&mut *code, 131, -1, 7, base, disp);
+        x86_b(&mut *code, imm);
+    } else {
+        x86_mem_base(&mut *code, 129, -1, 7, base, disp);
+        x86_u32(&mut *code, imm);
+    }
+}
+
+// `mov $val, %reg` with the shortest encoding that sets all
+// 64 bits (mirrors `mov_const` in `src/elf.rs`).
+pub fn x86_mov_const(code: &mut Vec<i32>, reg: i32, val: i32) {
+    if (val >> 32) == 0 {
+        // mov $imm32, %r32 (zero-extends)
+        if reg >= 8 {
+            x86_b(&mut *code, 65);
+        }
+        x86_b(&mut *code, 184 + (reg & 7));
+        x86_u32(&mut *code, val);
+    } else if val < 0 && val >= -2147483647 - 1 {
+        x86_mov_imm32_reg(&mut *code, reg, val);
+    } else {
+        x86_mov_imm64_reg(&mut *code, reg, val);
     }
 }
 

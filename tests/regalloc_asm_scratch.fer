@@ -1,7 +1,7 @@
 // asm! out-stores must not clobber RBX/R12-R15. The register allocator keeps
-// expression temps of a fn there across calls to "register-preserving" fns
-// (fns without asm); an asm fn has no plan and no prologue save, so its own
-// scratch/auto registers were the only thing that could corrupt them.
+// expression temps of a fn there across calls to Ferra fns, so an asm fn
+// saves all of them in its prologue. The R12 scratch address also covers the
+// SIB byte of a store through `[r12]`.
 // Expected output (same with FERRA_NO_REGALLOC=1):
 //   65 65
 //   67 67
@@ -45,7 +45,7 @@ fn four(a: i64, b: i64, c: i64) -> i64 {
     return o;
 }
 
-// No asm in these: their callers treat them as register-preserving.
+// No asm in these: they save only the registers they use themselves.
 fn w2(a: i64, b: i64) -> i64 {
     let mut r: i64 = 0;
     let mut q: i64 = 0;

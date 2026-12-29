@@ -2712,6 +2712,22 @@ pub fn opt_remap_label(
     return fresh;
 }
 
+// Append `from`'s multi-temp runs (packed `multi`) to the
+// `[fn, base, n]` triples of `to`, shifted by `shift`.
+pub fn opt_multi_append(multi: &Vec<i32>, from: i32, to: i32, shift: i32, out: &mut Vec<i32>) {
+    if multi.len() == 0 {
+        return;
+    }
+    let mut i = multi[from];
+    let end = multi[from + 1];
+    while i < end {
+        out.push(to);
+        out.push(multi[i] + shift);
+        out.push(multi[i + 1]);
+        i += 2;
+    }
+}
+
 // One inlining round: rebuilds ins into new_ins (fn_meta
 // updated in place), returns true if anything inlined.
 // Callee bodies are read from the original `ins` snapshot.
@@ -2725,6 +2741,8 @@ pub fn opt_inline_round(
     new_ins: &mut Vec<i32>,
     label_holder: &mut Vec<i32>,
     changed_flags: &mut Vec<i32>,
+    multi: &Vec<i32>,
+    multi_out: &mut Vec<i32>,
 ) -> bool {
     let nfns = fn_names.len();
     // Snapshot of fn_meta: callee bodies are read from the
@@ -2799,6 +2817,7 @@ pub fn opt_inline_round(
     let mut any = false;
     let mut caller = 0;
     while caller < nfns {
+        opt_multi_append(multi, caller, caller, 0, &mut *multi_out);
         let cbase = caller * IR_FN_STRIDE;
         let ins_start = meta_snap[cbase + 2];
         let ins_len = meta_snap[cbase + 3];
@@ -2831,6 +2850,7 @@ pub fn opt_inline_round(
                         inlined = true;
                         let base = cur_ntemps;
                         cur_ntemps += k_ntemps;
+                        opt_multi_append(multi, callee, caller, base, &mut *multi_out);
                         let end_label = label_holder[0];
                         label_holder[0] = end_label + 1;
                         let lst = ir_ins_lst(ins, row);
@@ -3203,6 +3223,7 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
     let mut dyn_vt_kinds: Vec<i32> = ir_opt_copy_i32(&prog.dyn_vt_kinds);
     let mut dyn_vt_fns: Vec<String> = ir_opt_copy_str(&prog.dyn_vt_fns);
     let mut dyn_vt_fns_meta: Vec<i32> = ir_opt_copy_i32(&prog.dyn_vt_fns_meta);
+    let mut fn_multi: Vec<i32> = ir_opt_copy_i32(&prog.fn_multi);
 
     let no_flags: Vec<i32> = Vec::new();
     ins = opt_optimise_all(&fn_names, &mut fn_meta, &ins, &mut ich, &no_flags);
@@ -3225,6 +3246,7 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
     while round < 3 {
         let mut new_ins: Vec<i32> = Vec::new();
         let mut changed_flags: Vec<i32> = opt_zeros(fn_names.len());
+        let mut runs: Vec<i32> = Vec::new();
         let changed = opt_inline_round(
             &fn_names,
             &mut fn_meta,
@@ -3235,7 +3257,12 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
             &mut new_ins,
             &mut label_holder,
             &mut changed_flags,
+            &fn_multi,
+            &mut runs,
         );
+        if fn_multi.len() > 0 {
+            fn_multi = ir_multi_pack(&runs, fn_names.len());
+        }
         ins = new_ins;
         if !changed {
             break;
@@ -3265,5 +3292,6 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
         dyn_vt_kinds,
         dyn_vt_fns,
         dyn_vt_fns_meta,
+        fn_multi,
     );
 }

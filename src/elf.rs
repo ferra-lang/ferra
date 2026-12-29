@@ -2947,7 +2947,6 @@ impl Emitter {
             self.reg_preserving = prog
                 .fns
                 .iter()
-                .filter(|g| !g.instrs.iter().any(|i| matches!(i, IrInstr::Asm { .. })))
                 .map(|g| g.name.clone())
                 .collect();
         }
@@ -2957,9 +2956,9 @@ impl Emitter {
             crate::regalloc::Shortcuts::find(f)
         };
         // Register allocation (Linux/Windows direct emitter only).
-        let plan = if self.no_regalloc
-            || !matches!(self.target, OsTarget::Linux | OsTarget::Windows)
-        {
+        let allocates = !self.no_regalloc
+            && matches!(self.target, OsTarget::Linux | OsTarget::Windows);
+        let plan = if !allocates {
             None
         } else {
             crate::regalloc::plan(f, &sc, &|name: &str| {
@@ -2978,6 +2977,17 @@ impl Emitter {
             nsave = p.used.len();
             around = p.around;
             self.ra = p.ra;
+        } else if allocates
+            && f.instrs.iter().any(|i| matches!(i, IrInstr::Asm { .. }))
+        {
+            // Inline asm may change any register, named or not
+            // (`cpuid` writes RBX), and callers keep values in the
+            // callee-saved ones: save them all, like a C function.
+            for (k, r) in crate::regalloc::REGS.iter().enumerate() {
+                self.saved_regs
+                    .push((*r, Self::slot_disp(f.ntemps + k as u32)));
+            }
+            nsave = crate::regalloc::REGS.len();
         }
         self.imm = sc.imm;
         let frame = ((f.ntemps as usize + nsave) * 8).next_multiple_of(16);
@@ -16857,10 +16867,7 @@ impl Emitter {
         }
         // Scratch registers for the out-stores: two registers no
         // operand uses (never rsp/rbp).
-        // Never RBX/R12-R15: the register allocator keeps the caller's
-        // temps there and an asm fn (no plan, no prologue save) would
-        // clobber them for good.
-        let scratch: Vec<u8> = [R10, 11, RAX, RCX, RDX, RSI, RDI, R8, R9]
+        let scratch: Vec<u8> = [R10, 11, 12, 13, 14, 15, RAX, RCX, RDX, RBX, RSI, RDI, R8, R9]
             .iter()
             .copied()
             .filter(|c| !used_codes.contains(c))
@@ -16874,13 +16881,6 @@ impl Emitter {
                 )
             }
         };
-        // An auto-picked RBX is callee-saved and may hold a caller temp.
-        let saves_rbx = operands.iter().zip(regs.iter()).any(|(op, r)| {
-            op.reg.is_none() && r.as_ref().map_or(false, |r| r.code == RBX)
-        });
-        if saves_rbx {
-            self.code.push(0x53); // push rbx
-        }
         // Move `in` / `inout` values into their registers.
         for (op, reg) in operands.iter().zip(regs.iter()) {
             let Some(reg) = reg else { continue };
@@ -16929,9 +16929,6 @@ impl Emitter {
             self.mov_reg_to_reg(scratch_val, reg.code, reg.width);
             self.mov_slot_to_reg(op.temp, scratch_addr);
             self.store_reg_to_mem(scratch_addr, scratch_val, reg.width);
-        }
-        if saves_rbx {
-            self.code.push(0x5B); // pop rbx
         }
         Ok(())
     }

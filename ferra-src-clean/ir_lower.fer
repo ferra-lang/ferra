@@ -96,7 +96,11 @@ pub const IR_ST_FL_ROOT: i32 = 18;
 // v3.1.0: `--target freestanding-x86_64` — `panic!` lowers to
 // a halt instead of printing + exiting (see `ir_lower_call`).
 pub const IR_ST_FREESTANDING: i32 = 19;
-pub const IR_ST_NSLOTS: i32 = 20;
+// Index of the function being lowered. `[fn, base, n]` triples
+// of every multi-temp run follow the fixed slots (see
+// `ir_fresh_temps` and `IrProgram::fn_multi`).
+pub const IR_ST_FN: i32 = 20;
+pub const IR_ST_NSLOTS: i32 = 21;
 
 // Use contexts (mirror `UseCtx` in `src/ir.rs`).
 pub const IR_CTX_READ: i32 = 0;
@@ -202,6 +206,10 @@ pub fn ir_fresh_temp(st: &mut Vec<i32>) -> i32 {
 pub fn ir_fresh_temps(st: &mut Vec<i32>, n: i32) -> i32 {
     let t = st[IR_ST_NTEMPS];
     st[IR_ST_NTEMPS] = t + n;
+    let f = st[IR_ST_FN];
+    st.push(f);
+    st.push(t);
+    st.push(n);
     return t;
 }
 
@@ -2380,6 +2388,7 @@ pub fn ir_lower_fn(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: &mu
     st[IR_ST_LINE] = ast_line(&p.nodes, fn_root);
     st[IR_ST_COL] = ast_col(&p.nodes, fn_root);
     st[IR_ST_NTEMPS] = 0;
+    st[IR_ST_FN] = fn_idx;
     st[IR_ST_EXPECTED] = -1;
     st[IR_ST_CTX] = IR_CTX_READ;
     let base = fn_idx * IR_FN_STRIDE;
@@ -14069,7 +14078,8 @@ pub fn ir_lower_fail(errs: &Vec<String>, file: &str, line: i32, col: i32) -> IrL
     let dyn_vt_kinds: Vec<i32> = Vec::new();
     let dyn_vt_fns: Vec<String> = Vec::new();
     let dyn_vt_fns_meta: Vec<i32> = Vec::new();
-    let prog = ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs, asm_strs, dyn_vt_traits, dyn_vt_mangles, dyn_vt_kinds, dyn_vt_fns, dyn_vt_fns_meta);
+    let fn_multi: Vec<i32> = Vec::new();
+    let prog = ir_program_new(fn_names, fn_meta, fnch, fn_strs, ins, ich, call_names, irt, irch, iss, strs, asm_strs, dyn_vt_traits, dyn_vt_mangles, dyn_vt_kinds, dyn_vt_fns, dyn_vt_fns_meta, fn_multi);
     let mut msg = "lowering failed".to_string();
     if errs.len() > 0 {
         msg = format!("{}", errs[0]);
@@ -14270,6 +14280,7 @@ pub fn ir_synth_begin(st: &mut Vec<i32>, ins: &Vec<i32>, irt: &Vec<i32>, irch: &
     st[IR_ST_LINE] = 1;
     st[IR_ST_COL] = 1;
     st[IR_ST_NTEMPS] = 0;
+    st[IR_ST_FN] = fi;
     st[IR_ST_EXPECTED] = -1;
     st[IR_ST_CTX] = IR_CTX_READ;
     st[IR_ST_RET_TY] = ret_ty;
@@ -14778,7 +14789,14 @@ pub fn ir_lower_freestanding(p: &Program, info: &ProgramInfo, freestanding: i32)
     if st[IR_ST_ERR] == 1 {
         return ir_lower_fail(&errs, &main_file, st[IR_ST_LINE], st[IR_ST_COL]);
     }
-    let prog_out = ir_program_new(fnames, fmeta, fch, fstrs, ins, ich, cnames, irt, irch, iss, strs, asm_strs, dyn_vt_traits, dyn_vt_mangles, dyn_vt_kinds, dyn_vt_fns, dyn_vt_fns_meta);
+    let mut runs: Vec<i32> = Vec::new();
+    let mut ri = IR_ST_NSLOTS;
+    while ri < st.len() {
+        runs.push(st[ri]);
+        ri += 1;
+    }
+    let fn_multi = ir_multi_pack(&runs, fnames.len());
+    let prog_out = ir_program_new(fnames, fmeta, fch, fstrs, ins, ich, cnames, irt, irch, iss, strs, asm_strs, dyn_vt_traits, dyn_vt_mangles, dyn_vt_kinds, dyn_vt_fns, dyn_vt_fns_meta, fn_multi);
     return ir_lower_result_new(true, String::from(""), String::from(""), 0, 0, prog_out);
 }
 
