@@ -1,0 +1,14 @@
+fn grow(v: &mut Vec<i64>) {
+    v.push(1);
+}
+
+fn first_after_grow(v: &mut Vec<i64>) {
+    let r = &v[0];
+    grow(v);
+    println!("{}", *r);
+}
+
+fn main() {
+    let mut v: Vec<i64> = vec![1i64];
+    first_after_grow(&mut v);
+}

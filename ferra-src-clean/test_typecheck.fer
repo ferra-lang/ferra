@@ -312,6 +312,8 @@ fn main() -> i32 {
 
     // Rust oracle: tests/type_errors (message + line match).
     if expect_err("tests/type_errors/assign_immutable.fer".to_string(), "cannot assign to immutable variable `x`", 3, "oracle-assign-immutable") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/reborrow_args.fer".to_string(), "v412-reborrow-args") { passed += 1; } else { failed += 1; }
+    if expect_err("tests/type_errors/shared_ref_for_mut_generic.fer".to_string(), "argument has wrong type: expected `&mut Vec<T>`, found `&Vec<i64>`", 6, "v412-shared-for-mut-generic") { passed += 1; } else { failed += 1; }
     if expect_err("tests/type_errors/mismatch.fer".to_string(), "mismatched types in `let x`: expected `i32`, found `&str`", 2, "oracle-mismatch") { passed += 1; } else { failed += 1; }
     if expect_err("tests/type_errors/unknown_var.fer".to_string(), "unknown variable `nosuchvar`", 2, "oracle-unknown-var") { passed += 1; } else { failed += 1; }
 

@@ -7,7 +7,9 @@
 //   67 67
 fn sum2(a: i64, b: i64) -> i64 {
     let mut z: i64 = 0;
-    while z < 1 { z = z + 1; }
+    while z < 1 {
+        z = z + 1;
+    }
     let mut r: i64 = 0;
     unsafe {
         asm!(
@@ -27,10 +29,18 @@ fn sum2(a: i64, b: i64) -> i64 {
 // Four auto-picked registers reach RBX (pool order RAX, RCX, RDX, RBX).
 fn four(a: i64, b: i64, c: i64) -> i64 {
     let mut z: i64 = 0;
-    while z < 1 { z = z + 1; }
+    while z < 1 {
+        z = z + 1;
+    }
     let mut o: i64 = 0;
     unsafe {
-        asm!("mov {0}, {1}\nadd {0}, {2}\nadd {0}, {3}", out(reg) o, in (reg) a, in (reg) b, in (reg) c);
+        asm!(
+            "mov {0}, {1}\nadd {0}, {2}\nadd {0}, {3}",
+            out(reg) o,
+            in (reg) a,
+            in (reg) b,
+            in (reg) c,
+        );
     }
     return o;
 }
@@ -39,14 +49,20 @@ fn four(a: i64, b: i64, c: i64) -> i64 {
 fn w2(a: i64, b: i64) -> i64 {
     let mut r: i64 = 0;
     let mut q: i64 = 0;
-    while q < 1 { r = r + sum2(a, b); q = q + 1; }
+    while q < 1 {
+        r = r + sum2(a, b);
+        q = q + 1;
+    }
     return r;
 }
 
 fn w4(a: i64, b: i64, c: i64) -> i64 {
     let mut r: i64 = 0;
     let mut q: i64 = 0;
-    while q < 1 { r = r + four(a, b, c); q = q + 1; }
+    while q < 1 {
+        r = r + four(a, b, c);
+        q = q + 1;
+    }
     return r;
 }
 
@@ -81,6 +97,7 @@ fn chain4(n: i64) -> i64 {
     }
     return s;
 }
+
 fn main() {
     println!("{} {}", chain2(1), chain2(1));
     println!("{} {}", chain4(1), chain4(1));

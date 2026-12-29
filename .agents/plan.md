@@ -19,6 +19,14 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-15)
 
+- **Ergonomics batch (v4.12, 2026-12-29, local commits on
+  `ergonomics-4.12`, not pushed/released):** `&mut` argument
+  reborrow, `&mut T` -> `&T`, open literals, `&String` indexing,
+  copies while shared-borrowed, two soundness fixes. Both compilers.
+  Linux: `cargo test` 581/581 in the main binary, all integration
+  suites pass; stage-2 == stage-3 (7,059,392 bytes); gates fib 55,
+  wc 4 13 75, threads 5050 / 4000. Design `docs/design/V4.12.md`.
+
 - **`std::net` on Windows x86-64 (Winsock) implemented +
   structural-verified locally (2026-12-17, Dat's order so
   FerBrowser can build as `.exe`; not pushed/released):**

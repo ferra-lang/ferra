@@ -1,9 +1,14 @@
 // Register allocator (Rust emitter only): hot scalar loops, values live
 // across calls, recursion, >6 params, floats and address-taken locals.
 // Output must be identical with FERRA_NO_REGALLOC=1.
-struct P { x: i64, y: i64 }
+struct P {
+    x: i64,
+    y: i64,
+}
 
-fn id(v: i64) -> i64 { return v; }
+fn id(v: i64) -> i64 {
+    return v;
+}
 
 fn many(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
     let mut s: i64 = 0;
@@ -16,7 +21,9 @@ fn many(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
 }
 
 fn fib(n: i64) -> i64 {
-    if n < 2 { return n; }
+    if n < 2 {
+        return n;
+    }
     return fib(n - 1) + fib(n - 2);
 }
 
@@ -45,7 +52,10 @@ fn main() {
     println!("{}", across(1000));
     let mut x: f64 = 0.0;
     let mut j: i64 = 0;
-    while j < 1000 { x = x + 0.5; j = j + 1; }
+    while j < 1000 {
+        x = x + 0.5;
+        j = j + 1;
+    }
     println!("{}", x);
     let mut p = P { x: 1, y: 2 };
     let q = &mut p;
@@ -56,6 +66,9 @@ fn main() {
     println!("{} {} {}", p.x, p.y, n);
     let mut t = String::new();
     let mut m: i64 = 0;
-    while m < 5 { t = t + "ab"; m = m + 1; }
+    while m < 5 {
+        t = t + "ab";
+        m = m + 1;
+    }
     println!("{} {}", t, m);
 }

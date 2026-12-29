@@ -483,3 +483,21 @@ ui.kinds, kind)`-style helpers. Related, same session: a
 (slices move), so `png_decode` copies its input into an owned
 `Vec<u8>` first. A compiler fix for the field-push header
 write-back is future work; the workaround is complete.
+
+## 16. (Medium) Hand-written reborrows, copies and suffixes (card-game simulator, 2026-12-29) — FIXED (v4.12)
+
+Hit porting a simulator from Python: `add(v); add(v);` with
+`v: &mut Vec<i64>` needed `&mut *v`, a `&mut` variable could not be
+passed as `&Vec<i64>`, `return 0 - 500` and `4 + i` needed `i64`
+suffixes, and `s[i]` on a `&String` failed in the back end.
+
+**Fixed in v4.12** (both compilers), see `docs/design/V4.12.md`.
+Fixture: `tests/reborrow_args.fer`. Two unsound programs found on the
+way are now rejected (`index_loan_through_ref.fer`,
+`shared_ref_for_mut_generic.fer`).
+
+## 17. (Low) Loans of call arguments last until the end of the statement (2026-12-29) — OPEN
+
+`size(v) + size(v)` with `v: &mut Vec<i64>`, and
+`println!("{} {}", run(&mut v), v.len())`, are rejected; Rust accepts
+the first. Workaround: bind the first call with `let`.

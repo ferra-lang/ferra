@@ -5809,6 +5809,18 @@ impl FnLower {
                         self.emit(IrInstr::Load { dest, addr });
                         Ok((dest, *elem))
                     }
+                    // v4.12: `s[i]` on a `&String` / `&mut String` —
+                    // the pointer is the string's heap buffer itself
+                    // (see `lower_str_base`).
+                    IrTy::Ptr(inner) if *inner == IrTy::String => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::StrIndex {
+                            dest,
+                            base: bt,
+                            index: it,
+                        });
+                        Ok((dest, IrTy::Int))
+                    }
                     // B0c (G-29): `self[i]` through a `&Vec<T>` /
                     // `&mut Vec<T>` receiver — load the Vec first.
                     IrTy::Ptr(inner) => match inner.as_ref() {
@@ -6304,6 +6316,18 @@ impl FnLower {
                         let dest = self.fresh_temp();
                         self.emit(IrInstr::Load { dest, addr });
                         Ok((dest, *elem))
+                    }
+                    // v4.12: `s[i]` on a `&String` / `&mut String` —
+                    // the pointer is the string's heap buffer itself
+                    // (see `lower_str_base`).
+                    IrTy::Ptr(inner) if *inner == IrTy::String => {
+                        let dest = self.fresh_temp();
+                        self.emit(IrInstr::StrIndex {
+                            dest,
+                            base: bt,
+                            index: it,
+                        });
+                        Ok((dest, IrTy::Int))
                     }
                     // B0c (G-29): `self[i]` through a `&Vec<T>` /
                     // `&mut Vec<T>` receiver — load the Vec first.

@@ -355,27 +355,94 @@ fn bc_pr_push_root(out: &mut Vec<i32>, root: i32, steps: &Vec<i32>) {
 // except across a dereference: a reference value and its
 // referent are different storage, so `[]` and `[Deref]` do
 // not overlap (mirrors `paths_overlap` in `src/borrowck.rs`).
+// v4.12: `v[i]` and `v.f` on a reference `v` reach through it
+// without a written `*`, so where one path has a `Deref` and
+// the other goes straight on, the `Deref` is stepped over.
 fn bc_overlap_steps(a: &Vec<i32>, a_start: i32, a_len: i32, b: &Vec<i32>, b_start: i32, b_len: i32) -> bool {
-    let mut n = 0;
-    while n < a_len && n < b_len {
-        if a[a_start + n] != b[b_start + n] {
-            break;
+    let mut i = 0;
+    let mut j = 0;
+    while i < a_len && j < b_len {
+        let x = a[a_start + i];
+        let y = b[b_start + j];
+        if x == y {
+            i += 1;
+            j += 1;
+        } else if x == BC_STEP_DEREF {
+            i += 1;
+        } else if y == BC_STEP_DEREF {
+            j += 1;
+        } else {
+            return false;
         }
-        n += 1;
     }
-    if n == a_len && n == b_len {
-        return true;
+    if i < a_len {
+        return a[a_start + i] != BC_STEP_DEREF;
     }
-    if n == a_len {
-        return b[b_start + n] != BC_STEP_DEREF;
+    if j < b_len {
+        return b[b_start + j] != BC_STEP_DEREF;
     }
-    if n == b_len {
-        return a[a_start + n] != BC_STEP_DEREF;
-    }
-    return false;
+    return true;
 }
 
 // ---------- places ----------
+
+// The place `*v` for the variable `id` (a reference): what the
+// deref arm of `bc_resolve_place` returns.
+fn bc_resolve_deref_var(info: &ProgramInfo, vars: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, id: i32) -> Vec<i32> {
+    // Reborrowing through a `&mut` freezes the original
+    // reference; through a shared `&` it does not.
+    let ty = vars[id * BC_VAR_STRIDE + BC_VAR_TY];
+    let mut inters: Vec<i32> = Vec::new();
+    if tc_info_ty_kind(info, ty) == TY_REF && tc_info_ty_b(info, ty) == 1 {
+        inters.push(id);
+    }
+    // Follow the variable's borrow origins; when the
+    // referent is not a tracked local, track the
+    // reference variable itself with a Deref step.
+    let bstart = vars[id * BC_VAR_STRIDE + BC_VAR_BSTART];
+    let blen = vars[id * BC_VAR_STRIDE + BC_VAR_BLEN];
+    let mut roots_buf: Vec<i32> = Vec::new();
+    let mut nroots = 0;
+    let mut i = 0;
+    while i < blen {
+        let o = bstart + i;
+        if origins[o * BC_ORIGIN_STRIDE + 0] == BC_ORG_LOCAL {
+            let root = origins[o * BC_ORIGIN_STRIDE + 1];
+            let pstart = origins[o * BC_ORIGIN_STRIDE + 2];
+            let plen = origins[o * BC_ORIGIN_STRIDE + 3];
+            let mut steps: Vec<i32> = Vec::new();
+            let mut j = 0;
+            while j < plen {
+                steps.push(paths[pstart + j]);
+                j += 1;
+            }
+            bc_pr_push_root(&mut roots_buf,  root,  &steps);
+            nroots += 1;
+        }
+        i += 1;
+    }
+    let mut out: Vec<i32> = Vec::new();
+    if nroots == 0 {
+        out.push(1);
+        out.push(id);
+        out.push(1);
+        out.push(BC_STEP_DEREF);
+    } else {
+        out.push(nroots);
+        let mut k = 0;
+        while k < roots_buf.len() {
+            out.push(roots_buf[k]);
+            k += 1;
+        }
+    }
+    out.push(inters.len());
+    let mut m = 0;
+    while m < inters.len() {
+        out.push(inters[m]);
+        m += 1;
+    }
+    return out;
+}
 
 // Resolve a place expression to the variable(s) it may refer
 // to. Pure: reads `vars`/`scopes`/`origins` only. A deref of
@@ -462,59 +529,7 @@ fn bc_resolve_place(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &V
             if id < 0 {
                 return bc_pr_empty();
             }
-            // Reborrowing through a `&mut` freezes the original
-            // reference; through a shared `&` it does not.
-            let ty = vars[id * BC_VAR_STRIDE + BC_VAR_TY];
-            let mut inters: Vec<i32> = Vec::new();
-            if tc_info_ty_kind(info, ty) == TY_REF && tc_info_ty_b(info, ty) == 1 {
-                inters.push(id);
-            }
-            // Follow the variable's borrow origins; when the
-            // referent is not a tracked local, track the
-            // reference variable itself with a Deref step.
-            let bstart = vars[id * BC_VAR_STRIDE + BC_VAR_BSTART];
-            let blen = vars[id * BC_VAR_STRIDE + BC_VAR_BLEN];
-            let mut roots_buf: Vec<i32> = Vec::new();
-            let mut nroots = 0;
-            let mut i = 0;
-            while i < blen {
-                let o = bstart + i;
-                if origins[o * BC_ORIGIN_STRIDE + 0] == BC_ORG_LOCAL {
-                    let root = origins[o * BC_ORIGIN_STRIDE + 1];
-                    let pstart = origins[o * BC_ORIGIN_STRIDE + 2];
-                    let plen = origins[o * BC_ORIGIN_STRIDE + 3];
-                    let mut steps: Vec<i32> = Vec::new();
-                    let mut j = 0;
-                    while j < plen {
-                        steps.push(paths[pstart + j]);
-                        j += 1;
-                    }
-                    bc_pr_push_root(&mut roots_buf,  root,  &steps);
-                    nroots += 1;
-                }
-                i += 1;
-            }
-            let mut out: Vec<i32> = Vec::new();
-            if nroots == 0 {
-                out.push(1);
-                out.push(id);
-                out.push(1);
-                out.push(BC_STEP_DEREF);
-            } else {
-                out.push(nroots);
-                let mut k = 0;
-                while k < roots_buf.len() {
-                    out.push(roots_buf[k]);
-                    k += 1;
-                }
-            }
-            out.push(inters.len());
-            let mut m = 0;
-            while m < inters.len() {
-                out.push(inters[m]);
-                m += 1;
-            }
-            return out;
+            return bc_resolve_deref_var(info,  vars,  origins,  paths,  id);
         }
         let res = bc_resolve_place(p,  info,  vars,  scopes,  bc,  origins,  paths,  inner);
         let mut out: Vec<i32> = Vec::new();
@@ -4125,7 +4140,12 @@ fn bc_check_ident(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
         bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans,  paths,  &res,  BC_USE_READ);
         return;
     }
-    bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans,  paths,  &res,  BC_USE_MOVE);
+    // v4.12: a copy only reads, so only a mutable loan blocks it.
+    let mut use_kind = BC_USE_MOVE;
+    if tc_info_ty_is_copy(info, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) {
+        use_kind = BC_USE_READ;
+    }
+    bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans,  paths,  &res,  use_kind);
     if bc[BC_OK] == 0 {
         return;
     }
@@ -4171,23 +4191,54 @@ fn bc_check_borrow(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut 
     if bc[BC_OK] == 0 {
         return;
     }
-    bc_check_place_intermediates(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res);
+    bc_borrow_place(p, &mut *bc, &mut *em, &*vars, &mut *loans, &mut *paths,  &res,  mutable,  dest);
+}
+
+// Borrow the resolved place `res`: its owners must not be moved,
+// and the new loan must not conflict with the live ones.
+fn bc_borrow_place(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, res: &Vec<i32>, mutable: bool, dest: i32) {
+    bc_check_place_intermediates(p, &mut *bc, &mut *em, vars, &*loans, &*paths,  res);
     if bc[BC_OK] == 0 {
         return;
     }
-    let n = bc_pr_nroots(&res);
+    let n = bc_pr_nroots(res);
     let mut i = 0;
     while i < n {
-        let root = bc_pr_root(&res,  i);
+        let root = bc_pr_root(res,  i);
         if vars[root * BC_VAR_STRIDE + BC_VAR_MOVED] == 1 {
-            let name = bc_var_name(p, &*vars,  root);
+            let name = bc_var_name(p, vars,  root);
             let msg = format!("borrow of moved value `{}`", name);
             bc_fail_cur(p, &mut *bc, &mut *em,  msg);
             return;
         }
         i += 1;
     }
-    bc_create_borrow(p, &mut *bc, &mut *em, &*vars, &mut *loans, &mut *paths,  &res,  mutable,  dest,  bc[BC_CUR_LINE]);
+    bc_create_borrow(p, &mut *bc, &mut *em, vars, &mut *loans, &mut *paths,  res,  mutable,  dest,  bc[BC_CUR_LINE]);
+}
+
+// v4.12: a call argument. A `&mut T` variable passed where the
+// parameter is a reference is reborrowed for the call, exactly as
+// if `&mut *v` (or `&*v` for a `&T` parameter) had been written,
+// so `v` stays usable afterwards. Anything else moves. `param` is
+// the parameter type, -1 when unknown (mirrors `check_call_arg`
+// in `src/borrowck.rs`).
+fn bc_check_call_arg(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, arg: i32, param: i32) {
+    if param >= 0 && tc_info_ty_kind(info, param) == TY_REF && ast_kind(&p.nodes, arg) == AST_EXPR_IDENT {
+        let id = bc_lookup_var(p, &*scopes, &*bc, ast_text(&p.nodes, arg));
+        if id >= 0 {
+            let ty = vars[id * BC_VAR_STRIDE + BC_VAR_TY];
+            if tc_info_ty_kind(info, ty) == TY_REF && tc_info_ty_b(info, ty) == 1 {
+                bc_walk_place_parts(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  arg);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                let res = bc_resolve_deref_var(info, &*vars, &*origins, &*paths, id);
+                bc_borrow_place(p, &mut *bc, &mut *em, &*vars, &mut *loans, &mut *paths, &res, tc_info_ty_b(info, param) == 1, BC_DEST_TRANSIENT);
+                return;
+            }
+        }
+    }
+    bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  arg,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
 }
 
 // `*e`: reading through a reference only uses the reference;
@@ -4516,9 +4567,20 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
             return;
         }
+        // v4.12: reference arguments are reborrowed for the call,
+        // unless the result may borrow from one of them (it holds
+        // a reference): then a `&mut` argument stays a move.
+        let mut callee_fn = tc_info_fn(info, &name);
+        if callee_fn >= 0 && tc_info_ty_contains_ref(info, tc_info_fn_ret(info, callee_fn)) {
+            callee_fn = -1;
+        }
         let mut i = 0;
         while i < args_len {
-            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+            let mut param = -1;
+            if callee_fn >= 0 && i < tc_info_fn_nparams(info, callee_fn) {
+                param = tc_info_fn_param_ty(info, callee_fn, i);
+            }
+            bc_check_call_arg(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i], param);
             if bc[BC_OK] == 0 {
                 return;
             }

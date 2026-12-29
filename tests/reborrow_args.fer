@@ -1,0 +1,120 @@
+// v4.12: arguments and literals that used to need hand-written
+// reborrows, copies or suffixes.
+struct Bag {
+    items: Vec<i64>,
+}
+
+impl Bag {
+    fn put(&mut self, other: &mut Vec<i64>) {
+        other.push(1);
+        self.items.push(1);
+    }
+
+    fn count(&self, other: &Vec<i64>) -> i32 {
+        return other.len() + self.items.len();
+    }
+}
+
+fn add(v: &mut Vec<i64>, x: i64) {
+    v.push(x);
+}
+
+fn total(v: &Vec<i64>) -> i64 {
+    let mut s = 0i64;
+    for i in 0..v.len() {
+        s += v[i];
+    }
+    return s;
+}
+
+// The same `&mut` parameter used many times, and passed as `&`.
+fn run(v: &mut Vec<i64>) -> i64 {
+    add(v, 1);
+    add(v, 2);
+    let t = total(v);
+    add(v, t);
+    return total(v);
+}
+
+fn fill(b: &mut Bag, other: &mut Vec<i64>) -> i32 {
+    b.put(other);
+    b.put(other);
+    return b.count(other);
+}
+
+fn bump(n: &mut i64) {
+    *n += 1;
+}
+
+fn twice(n: &mut i64) {
+    bump(n);
+    bump(n);
+}
+
+fn size<T>(v: &mut Vec<T>) -> i32 {
+    return v.len();
+}
+
+fn sizes(v: &mut Vec<i64>) -> i32 {
+    let k = size(v);
+    return k + size(v);
+}
+
+fn text_len(s: &String) -> i32 {
+    return s.len();
+}
+
+fn text_twice(s: &mut String) -> i32 {
+    return text_len(s) + text_len(s);
+}
+
+// Indexing through `&String` / `&mut String`.
+fn first(s: &String) -> char {
+    return s[0];
+}
+
+fn last(s: &mut String) -> char {
+    return s[s.len() - 1];
+}
+
+// A literal takes the type of the context or the other operand.
+fn below_zero() -> i64 {
+    return 0 - 500;
+}
+
+fn at(v: &Vec<i64>, i: i32) -> i64 {
+    return v[i];
+}
+
+// Copying `b` while a field of it is borrowed.
+fn same(b: &Bag) -> bool {
+    return size_is(b, at(&b.items, 0)) || size_is(b, at(&b.items, 1));
+}
+
+fn size_is(b: &Bag, n: i64) -> bool {
+    return total(&b.items) == n + 1;
+}
+
+fn main() -> i32 {
+    let mut v: Vec<i64> = Vec::new();
+    let r = run(&mut v);
+    println!("{} {}", r, v.len());
+    let mut b = Bag { items: Vec::new() };
+    let mut o: Vec<i64> = Vec::new();
+    let k = fill(&mut b, &mut o);
+    println!("{} {}", k, same(&b));
+    let mut n = 5i64;
+    twice(&mut n);
+    println!("{} {}", n, sizes(&mut v));
+    let mut s = String::from("abc");
+    let len = text_twice(&mut s);
+    let z = last(&mut s);
+    println!("{} {} {}", len, first(&s), z);
+    let big = 5000000000i64;
+    println!("{} {} {}", below_zero(), 4 + n, 1 < big);
+    let x = 7;
+    let rx = &x;
+    let y = x;
+    println!("{} {}", y, *rx);
+    return 0;
+}

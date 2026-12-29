@@ -4155,6 +4155,21 @@ mod tests {
     }
 
     #[test]
+    fn e2e_reborrow_args() {
+        // v4.12: implicit reborrow of `&mut` arguments, `&mut T` as
+        // `&T`, open literals, `&String` indexing, copies of a
+        // borrowed value.
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/reborrow_args.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "6 3\n4 true\n7 6\n6 97 99\n-500 11 true\n7 7\n"
+        );
+        assert!(stderr.is_empty());
+    }
+
+    #[test]
     fn e2e_deref_string_eq() {
         // Regression: `*t` on `t: &String` / `&mut String` is the
         // heap pointer itself (a `&str` view). It used to load
@@ -6546,6 +6561,7 @@ mod tests {
         fs_remove_once(true);
     }
 
+    #[cfg(unix)]
     #[test]
     fn e2e_fs_write() {
         // B0b: `std::fs::write` / `write_bytes` /

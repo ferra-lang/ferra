@@ -4393,7 +4393,85 @@ fn tc_infer_ident(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mu
 
 // ---------- binary operators ----------
 
-fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, closures: &mut Vec<i32>, op: i32, left: i32, right: i32, node: i32) -> i32 {
+// v4.12: a number literal without a suffix, or arithmetic made
+// only of such literals (`4`, `-1`, `0 - 500`). Its type is still
+// open, so it takes the type of the other operand or of the
+// context instead of defaulting to `i32` / `f64` first (mirrors
+// `is_open_literal` in `src/typecheck.rs`).
+fn tc_is_open_literal(p: &Program, e: i32) -> bool {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_INT || kind == AST_EXPR_FLOAT {
+        let lit = program_node_text(p, e);
+        return ty_split_suffix(&lit) == lit.len();
+    }
+    if kind == AST_EXPR_UNARY && ast_i0(&p.nodes, e) == AST_UN_NEG {
+        return tc_is_open_literal(p, ast_a(&p.nodes, e));
+    }
+    if kind == AST_EXPR_BINARY {
+        let op = ast_i0(&p.nodes, e);
+        if op == AST_BIN_AND || op == AST_BIN_OR || op == AST_BIN_EQ || op == AST_BIN_NOTEQ || op == AST_BIN_LT || op == AST_BIN_LTEQ || op == AST_BIN_GT || op == AST_BIN_GTEQ {
+            return false;
+        }
+        let left = ast_a(&p.nodes, e);
+        let right = ast_b(&p.nodes, e);
+        return tc_is_open_literal(p, left) && tc_is_open_literal(p, right);
+    }
+    return false;
+}
+
+// The type an open literal gets when nothing else decides it.
+fn tc_open_literal_default(p: &Program, tys: &mut Vec<i32>, e: i32) -> i32 {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_FLOAT {
+        return ty_float(&mut *tys, TY_F64);
+    }
+    if kind == AST_EXPR_UNARY || kind == AST_EXPR_BINARY {
+        return tc_open_literal_default(p, &mut *tys, ast_a(&p.nodes, e));
+    }
+    return ty_int(&mut *tys, TY_I32);
+}
+
+// The right operand's type: `early` when `tc_infer_binary` has
+// already inferred it, a fresh inference with `hint` otherwise.
+fn tc_infer_right(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, closures: &mut Vec<i32>, right: i32, hint: i32, early: i32) -> i32 {
+    if early >= 0 {
+        return early;
+    }
+    return tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, hint);
+}
+
+fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut Vec<i32>, tych: &mut Vec<i32>, ss: &mut Vec<String>, ch: &mut Vec<i32>, defs: &mut Vec<i32>, tnames: &Vec<i32>, vars: &mut Vec<i32>, vartypes: &mut Vec<i32>, closures: &mut Vec<i32>, op: i32, left: i32, right: i32, node: i32, expected: i32) -> i32 {
+    // v4.12: when the left operand is an open literal, its type
+    // comes from the right operand (`4 + i`), or from the context
+    // when both are literals (`return 0 - 500`). The right
+    // operand is then inferred first, and only once: `early_rt`
+    // reaches the arms below through `tc_infer_right`.
+    let comparison = op == AST_BIN_EQ || op == AST_BIN_NOTEQ || op == AST_BIN_LT || op == AST_BIN_LTEQ || op == AST_BIN_GT || op == AST_BIN_GTEQ;
+    let mut context = -1;
+    if expected >= 0 && !comparison && ty_is_numeric(&*tys, expected) {
+        context = expected;
+    }
+    let mut left_hint = -1;
+    let mut early_rt = -1;
+    if op != AST_BIN_AND && op != AST_BIN_OR && tc_is_open_literal(p, left) {
+        left_hint = context;
+        if op != AST_BIN_SHL && op != AST_BIN_SHR && !tc_is_open_literal(p, right) {
+            // Without a context the right operand keeps the hint
+            // it always had: the literal's default type.
+            let mut hint = context;
+            if hint < 0 {
+                hint = tc_open_literal_default(p, &mut *tys, left);
+            }
+            early_rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, hint);
+            if !tc_ok(&*ck) {
+                return tc_err_ty(&*ck);
+            }
+            left_hint = -1;
+            if ty_is_numeric(&*tys, early_rt) {
+                left_hint = early_rt;
+            }
+        }
+    }
     // v4.8 (docs/design/V4.8.md §2/§3): SIMD vector
     // operators. Infer the left operand once here; a vector
     // left operand is handled entirely by this branch, and
@@ -4401,14 +4479,14 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
     // operand again per arm would be exponential on
     // left-nested expressions and would double-record
     // locals).
-    let lt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, left, -1);
+    let lt0 = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, left, left_hint);
     if !tc_ok(&*ck) {
         return tc_err_ty(&*ck);
     }
     let vname = ty_simd_name(&*tys, &*ss, lt0);
     if vname != "" {
         if op == AST_BIN_ADD || op == AST_BIN_SUB || op == AST_BIN_MUL || op == AST_BIN_DIV || op == AST_BIN_BITAND || op == AST_BIN_BITOR || op == AST_BIN_BITXOR {
-            let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt0);
+            let rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt0, early_rt);
             if !tc_ok(&*ck) {
                 return tc_err_ty(&*ck);
             }
@@ -4423,7 +4501,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
             return lt0;
         }
         if op == AST_BIN_EQ || op == AST_BIN_NOTEQ || op == AST_BIN_LT || op == AST_BIN_LTEQ || op == AST_BIN_GT || op == AST_BIN_GTEQ {
-            let _rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt0);
+            let _rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt0, early_rt);
             if !tc_ok(&*ck) {
                 return tc_err_ty(&*ck);
             }
@@ -4449,7 +4527,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
             tc_fail(&mut *ck, &mut *em, p, node, msg);
             return tc_err_ty(&*ck);
         }
-        let _rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, -1);
+        let _rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, -1, early_rt);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
@@ -4462,7 +4540,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
     if op == AST_BIN_AND || op == AST_BIN_OR {
         let bool_ty = ty_bool(&mut *tys);
         let lt = lt0;
-        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, bool_ty);
+        let rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, bool_ty, early_rt);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
@@ -4480,7 +4558,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
     }
     if op == AST_BIN_EQ || op == AST_BIN_NOTEQ {
         let lt = lt0;
-        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt);
+        let rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt, early_rt);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
@@ -4505,7 +4583,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
     }
     if op == AST_BIN_LT || op == AST_BIN_LTEQ || op == AST_BIN_GT || op == AST_BIN_GTEQ {
         let lt = lt0;
-        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt);
+        let rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt, early_rt);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
@@ -4537,7 +4615,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
             let str_ref = ty_ref(&mut *tys, 0, s_inner);
             let lt_is_str = ty_kind(&*tys, lt) == TY_STRING || ty_eq(&*tys, &*tych, lt, str_ref);
             if lt_is_str {
-                let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, -1);
+                let rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, -1, early_rt);
                 if !tc_ok(&*ck) {
                     return tc_err_ty(&*ck);
                 }
@@ -4552,7 +4630,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
                 return tc_err_ty(&*ck);
             }
         }
-        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt);
+        let rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt, early_rt);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
@@ -4586,7 +4664,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
     }
     if op == AST_BIN_BITAND || op == AST_BIN_BITOR || op == AST_BIN_BITXOR {
         let lt = lt0;
-        let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt);
+        let rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, lt, early_rt);
         if !tc_ok(&*ck) {
             return tc_err_ty(&*ck);
         }
@@ -4602,7 +4680,7 @@ fn tc_infer_binary(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &m
     }
     // Shl / Shr.
     let lt = lt0;
-    let rt = tc_infer(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, -1);
+    let rt = tc_infer_right(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, right, -1, early_rt);
     if !tc_ok(&*ck) {
         return tc_err_ty(&*ck);
     }
@@ -5107,7 +5185,7 @@ pub fn tc_infer(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut 
         let op = ast_i0(&p.nodes, expr);
         let left = ast_a(&p.nodes, expr);
         let right = ast_b(&p.nodes, expr);
-        return tc_infer_binary(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, op, left, right, expr);
+        return tc_infer_binary(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, op, left, right, expr, expected);
     }
     if kind == AST_EXPR_INDEX {
         let base = ast_a(&p.nodes, expr);
@@ -6113,7 +6191,9 @@ fn tc_unify_param(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, param: i32,
     if (pk == TY_VEC && ak == TY_VEC) || (pk == TY_BOX && ak == TY_BOX) || (pk == TY_SLICE && ak == TY_SLICE) || (pk == TY_ARRAY && ak == TY_ARRAY) || (pk == TY_RANGE && ak == TY_RANGE) {
         return tc_unify_param(tys, tych, ss, ty_a(tys, param), ty_a(tys, actual), type_params, &mut *subst);
     }
-    if pk == TY_REF && ak == TY_REF {
+    // v4.12: a `&T` argument never binds a `&mut T` parameter (it
+    // falls through to the mismatch below).
+    if pk == TY_REF && ak == TY_REF && (ty_b(tys, param) == 0 || ty_b(tys, actual) == 1) {
         return tc_unify_param(tys, tych, ss, ty_a(tys, param), ty_a(tys, actual), type_params, &mut *subst);
     }
     if pk == TY_NAMED && ak == TY_NAMED {
@@ -8566,7 +8646,7 @@ fn tc_infer_call(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys: &mut
                 tc_fail(&mut *ck, &mut *em, p, expr, msg);
                 return tc_err_ty(&*ck);
             }
-            let _bt = tc_infer_binary(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, AST_BIN_EQ, p.children[lst], p.children[lst + 1], expr);
+            let _bt = tc_infer_binary(p, &mut *ck, &mut *em, &mut *tys, &mut *tych, &mut *ss, &mut *ch, &mut *defs, tnames, &mut *vars, &mut *vartypes, &mut *closures, AST_BIN_EQ, p.children[lst], p.children[lst + 1], expr, -1);
             if !tc_ok(&*ck) {
                 return tc_err_ty(&*ck);
             }

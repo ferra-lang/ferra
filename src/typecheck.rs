@@ -361,9 +361,67 @@ fn vec_to_slice_coercion(actual: &Ty, expected: &Ty) -> bool {
     )
 }
 
-/// `types_match`, plus the `&Vec<T>` → `&[T]` coercion above.
+/// v4.12: `&mut T` coerces to `&T` at value positions, as if
+/// written `&*v`. Both have the same representation. `[T]` and
+/// `str` are left out: their references are views, not pointers to
+/// a slot.
+fn mut_to_shared_coercion(actual: &Ty, expected: &Ty) -> bool {
+    matches!(
+        (actual, expected),
+        (
+            Ty::Ref {
+                mutable: true,
+                inner: a
+            },
+            Ty::Ref {
+                mutable: false,
+                inner: e
+            }
+        ) if a == e && !matches!(a.as_ref(), Ty::Slice(_) | Ty::Str)
+    )
+}
+
+/// v4.12: a number literal without a suffix, or arithmetic made
+/// only of such literals (`4`, `-1`, `0 - 500`). Its type is still
+/// open, so it takes the type of the other operand or of the
+/// context instead of defaulting to `i32` / `f64` first.
+fn is_open_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Int(s) | Expr::Float(s) => split_suffix(s).1.is_none(),
+        Expr::Unary { op: UnOp::Neg, expr } => is_open_literal(expr),
+        Expr::Binary { op, left, right } => {
+            !matches!(
+                op,
+                BinOp::And
+                    | BinOp::Or
+                    | BinOp::Eq
+                    | BinOp::NotEq
+                    | BinOp::Lt
+                    | BinOp::LtEq
+                    | BinOp::Gt
+                    | BinOp::GtEq
+            ) && is_open_literal(left)
+                && is_open_literal(right)
+        }
+        _ => false,
+    }
+}
+
+/// The type an open literal gets when nothing else decides it.
+fn open_literal_default(e: &Expr) -> Ty {
+    match e {
+        Expr::Float(_) => Ty::Float(FloatTy::F64),
+        Expr::Unary { expr, .. } => open_literal_default(expr),
+        Expr::Binary { left, .. } => open_literal_default(left),
+        _ => Ty::Int(IntTy::I32),
+    }
+}
+
+/// `types_match`, plus the `&Vec<T>` → `&[T]` and `&mut T` → `&T`
+/// coercions above.
 fn types_match_or_coerce(actual: &Ty, expected: &Ty) -> bool {
     types_match(actual, expected)
+        || mut_to_shared_coercion(actual, expected)
         || vec_to_slice_coercion(actual, expected)
         || raw_ptr_coercion(actual, expected)
 }
@@ -4124,7 +4182,7 @@ impl Checker {
                     })
                 }
             },
-            Expr::Binary { op, left, right } => self.infer_binary(*op, left, right),
+            Expr::Binary { op, left, right } => self.infer_binary(*op, left, right, expected),
             Expr::Call { callee, args } => self.infer_call(callee, args, expected),
             Expr::Index { base, index } => {
                 let bt = self.infer(base, None)?;
@@ -4758,20 +4816,55 @@ impl Checker {
         op: BinOp,
         left: &Expr,
         right: &Expr,
+        expected: Option<&Ty>,
     ) -> Result<Ty, TypeError> {
         use BinOp::*;
+        // v4.12: when the left operand is an open literal, its type
+        // comes from the right operand (`4 + i`), or from the
+        // context when both are literals (`return 0 - 500`). The
+        // right operand is then inferred first, and only once:
+        // `early_rt` feeds the arms below through `right_ty!`.
+        let comparison = matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq);
+        let context = match expected {
+            Some(t) if is_numeric(t) && !comparison => Some(t.clone()),
+            _ => None,
+        };
+        let mut left_hint: Option<Ty> = None;
+        let mut early_rt: Option<Ty> = None;
+        if !matches!(op, And | Or) && is_open_literal(left) {
+            left_hint = context.clone();
+            if !matches!(op, Shl | Shr) && !is_open_literal(right) {
+                // Without a context the right operand keeps the
+                // hint it always had: the literal's default type.
+                let hint = match context {
+                    Some(t) => t,
+                    None => open_literal_default(left),
+                };
+                let rt = self.infer(right, Some(&hint))?;
+                left_hint = if is_numeric(&rt) { Some(rt.clone()) } else { None };
+                early_rt = Some(rt);
+            }
+        }
+        macro_rules! right_ty {
+            ($hint:expr) => {
+                match early_rt.take() {
+                    Some(t) => t,
+                    None => self.infer(right, $hint)?,
+                }
+            };
+        }
         // v4.8 (docs/design/V4.8.md §2/§3): SIMD vector operators.
         // Peek at the left type first only when it could be a
         // vector: inferring it here and again in the arms below
         // would double-record LSP info, so this branch handles
         // every operator for a vector left operand itself.
         let lt0 = {
-            let lt = self.infer(left, None)?;
+            let lt = self.infer(left, left_hint.as_ref())?;
             if let Some((vname, _, _)) = simd_of_ty(&lt) {
                 let vname = vname.to_string();
                 match op {
                     Add | Sub | Mul | Div | BitAnd | BitOr | BitXor => {
-                        let rt = self.infer(right, Some(&lt))?;
+                        let rt = right_ty!(Some(&lt));
                         if !types_match(&lt, &rt) {
                             let sym = match op {
                                 Add => "+",
@@ -4789,7 +4882,7 @@ impl Checker {
                         return Ok(lt);
                     }
                     Eq | NotEq | Lt | LtEq | Gt | GtEq => {
-                        let _ = self.infer(right, Some(&lt))?;
+                        let _ = right_ty!(Some(&lt));
                         let sym = match op {
                             Eq => "==",
                             NotEq => "!=",
@@ -4811,7 +4904,7 @@ impl Checker {
                         ));
                     }
                     _ => {
-                        let _ = self.infer(right, None)?;
+                        let _ = right_ty!(None);
                         let sym = match op {
                             Mod => "%",
                             Shl => "<<",
@@ -4834,7 +4927,7 @@ impl Checker {
         match op {
             And | Or => {
                 let lt = lt0.clone();
-                let rt = self.infer(right, Some(&Ty::Bool))?;
+                let rt = right_ty!(Some(&Ty::Bool));
                 if (lt != Ty::Bool && lt != Ty::Error && lt != Ty::Never)
                     || (rt != Ty::Bool && rt != Ty::Error && rt != Ty::Never)
                 {
@@ -4847,7 +4940,7 @@ impl Checker {
             }
             Eq | NotEq => {
                 let lt = lt0.clone();
-                let rt = self.infer(right, Some(&lt))?;
+                let rt = right_ty!(Some(&lt));
                 // B0b: `String` and `&str` compare by contents in
                 // either order (previously `String == &str` and
                 // `String != &str` were both rejected even though
@@ -4868,7 +4961,7 @@ impl Checker {
             }
             Lt | LtEq | Gt | GtEq => {
                 let lt = lt0.clone();
-                let rt = self.infer(right, Some(&lt))?;
+                let rt = right_ty!(Some(&lt));
                 // v1.1 (DOGFOOD item 2): `String`/`&str` order
                 // lexicographically (byte-wise), in either
                 // combination — like `==`/`!=` already do (B0b).
@@ -4914,7 +5007,7 @@ impl Checker {
                     };
                     let is_str = |t: &Ty| *t == Ty::String || *t == str_ref;
                     if is_str(&lt) {
-                        let rt = self.infer(right, None)?;
+                        let rt = right_ty!(None);
                         if is_str(&rt) {
                             return Ok(Ty::String);
                         }
@@ -4923,7 +5016,7 @@ impl Checker {
                         ));
                     }
                 }
-                let rt = self.infer(right, Some(&lt))?;
+                let rt = right_ty!(Some(&lt));
                 if !types_match(&lt, &rt) {
                     let sym = match op {
                         Add => "+",
@@ -4966,7 +5059,7 @@ impl Checker {
             }
             BitAnd | BitOr | BitXor => {
                 let lt = lt0.clone();
-                let rt = self.infer(right, Some(&lt))?;
+                let rt = right_ty!(Some(&lt));
                 if !types_match(&lt, &rt) || (!is_int(&lt) && lt != Ty::Error) {
                     let sym = match op {
                         BitAnd => "&",
@@ -4981,7 +5074,7 @@ impl Checker {
             }
             Shl | Shr => {
                 let lt = lt0.clone();
-                let rt = self.infer(right, None)?;
+                let rt = right_ty!(None);
                 if !is_int(&lt) || !is_int(&rt) {
                     if lt != Ty::Error && rt != Ty::Error {
                         let sym = if op == Shl { "<<" } else { ">>" };
@@ -5087,14 +5180,18 @@ fn unify_param(
             | (Ty::Slice(p), Ty::Slice(a))
             | (Ty::Array(p, _), Ty::Array(a, _))
             | (Ty::Range(p), Ty::Range(a)) => Some(vec![(p, a)]),
+            // v4.12: a `&T` argument never binds a `&mut T`
+            // parameter (it falls through to the mismatch below).
             (
                 Ty::Ref {
-                    inner: p, ..
+                    inner: p,
+                    mutable: pm,
                 },
                 Ty::Ref {
-                    inner: a, ..
+                    inner: a,
+                    mutable: am,
                 },
-            ) => Some(vec![(p, a)]),
+            ) if !*pm || *am => Some(vec![(p, a)]),
             (Ty::Named(pn, pargs), Ty::Named(an, aargs))
                 if pn == an && pargs.len() == aargs.len() =>
             {
@@ -6677,7 +6774,7 @@ fn unify_param(
                             args.len()
                         ));
                     }
-                    self.infer_binary(BinOp::Eq, &args[0], &args[1])?;
+                    self.infer_binary(BinOp::Eq, &args[0], &args[1], None)?;
                     if args.len() >= 3 {
                         if !matches!(args[2], Expr::Str(_)) {
                             return self.err(
@@ -11410,11 +11507,38 @@ fn main() {
     }
 
     #[test]
+    fn open_literal_takes_the_other_type() {
+        assert_ok("fn f() -> i64 { return 0 - 500; }");
+        assert_ok("fn f(i: i64) -> i64 { return 4 + i; }");
+        assert_ok("fn f(i: i64) -> bool { return 1 < i && 2 * 3 == i; }");
+        assert_ok("fn f(x: f32) -> f32 { return 1.5 * x; }");
+        // Without a context the default is still `i32`.
+        assert_ok("fn f() -> i32 { let x = 4 + 5; return x; }");
+        // Only open literals adapt: a typed operand never converts.
+        assert_err("fn f(a: i32, b: i64) -> i64 { return a + b; }", "i32");
+        assert_err("fn f(b: i64) -> i64 { return 4i32 + b; }", "i32");
+    }
+
+    #[test]
+    fn mut_ref_coerces_to_shared() {
+        assert_ok("fn g(v: &Vec<i64>) {} fn h(v: &mut Vec<i64>) { g(v); }");
+        assert_err(
+            "fn g(v: &mut Vec<i64>) {} fn h(v: &Vec<i64>) { g(v); }",
+            "expected `&mut Vec<i64>`",
+        );
+        assert_err(
+            "fn g(v: &Vec<i64>) {} fn h(v: &mut Vec<i32>) { g(v); }",
+            "expected `&Vec<i64>`",
+        );
+    }
+
+    #[test]
     fn fixture_type_error_files() {
         for (path, needle) in [
             ("tests/type_errors/mismatch.fer", "mismatched types"),
             ("tests/type_errors/unknown_var.fer", "unknown variable"),
             ("tests/type_errors/assign_immutable.fer", "immutable variable"),
+            ("tests/type_errors/shared_ref_for_mut_generic.fer", "expected `&mut Vec<T>`, found `&Vec<i64>`"),
         ] {
             match check_file(path) {
                 Ok(()) => panic!("{path} should fail to typecheck"),

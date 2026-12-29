@@ -5191,7 +5191,12 @@ pub fn ir_lower_index(p: &Program, info: &ProgramInfo, st: &mut Vec<i32>, errs: 
         return -1;
     }
     if bty0 >= 0 {
-        let bk0k = ir_ty_kind(&*irt, bty0);
+        let mut bk0k = ir_ty_kind(&*irt, bty0);
+        // v4.12: through a `&String` / `&mut String` the pointer
+        // is the string's heap buffer itself.
+        if bk0k == IR_TY_PTR && ir_ty_kind(&*irt, ir_ty_a(&*irt, bty0)) == IR_TY_STRING {
+            bk0k = IR_TY_STRING;
+        }
         if bk0k == IR_TY_STRING || bk0k == IR_TY_STR {
             let bt0 = ir_lower_expr_read(p, info, &mut *st, &mut *errs, &mut *ins, &mut *ich, &mut *irt, &mut *irch, &mut *iss, &mut *strs, &mut *cnames, &mut *vars, &mut *vnames, &mut *scopes, &mut *loops, &mut *fmeta, &mut *fch, &mut *fnames, &mut *fstrs, groots, gnames, &mut *mqueue, &mut *mch, &mut *mnames, sname, sty, base_e);
             if st[IR_ST_ERR] == 1 {

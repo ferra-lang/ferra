@@ -2669,22 +2669,32 @@ enum EscapeCtx {
 /// across a dereference: a reference value and its referent are different
 /// storage, so `[]` and `[Deref]` do not overlap (copying a reference
 /// while its referent is borrowed is fine, verified against rustc).
+///
+/// v4.12: `v[i]` and `v.f` on a reference `v` reach through it without a
+/// written `*`, so where one path has a `Deref` and the other goes
+/// straight on, the `Deref` is stepped over: `v[0]` overlaps `*v`, and
+/// `v.f` overlaps `(*v).f` but not `(*v).g`.
 fn paths_overlap(a: &[PathElem], b: &[PathElem]) -> bool {
-    let n = a
-        .iter()
-        .zip(b.iter())
-        .take_while(|(x, y)| x == y)
-        .count();
-    if n == a.len() && n == b.len() {
-        return true;
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if matches!(a[i], PathElem::Deref) {
+            i += 1;
+        } else if matches!(b[j], PathElem::Deref) {
+            j += 1;
+        } else {
+            return false;
+        }
     }
-    if n == a.len() {
-        return !matches!(b[n], PathElem::Deref);
+    if i < a.len() {
+        return !matches!(a[i], PathElem::Deref);
     }
-    if n == b.len() {
-        return !matches!(a[n], PathElem::Deref);
+    if j < b.len() {
+        return !matches!(b[j], PathElem::Deref);
     }
-    false
+    true
 }
 
 fn union_origins<I>(iters: I) -> Vec<Origin>
@@ -3531,7 +3541,8 @@ impl<'a> BChecker<'a> {
     }
 
     /// Use a variable as a value. A read is blocked only by a mutable
-    /// loan; a move/copy is blocked by any loan. A `Move` value is
+    /// loan, and so is a copy (v4.12); a move is blocked by any loan. A
+    /// `Move` value is
     /// marked moved and its loans transfer to the destination; a `Copy`
     /// value stays live and its loans are duplicated there.
     fn check_ident(&mut self, name: &str, ctx: Ctx, dest: Dest) -> Result<(), BorrowError> {
@@ -3567,7 +3578,8 @@ impl<'a> BChecker<'a> {
                     .get(&id)
                     .map(|v| is_copy(&v.ty))
                     .unwrap_or(true);
-                self.check_place_roots(&[(id, vec![])], UseKind::Move)?;
+                let kind = if copy { UseKind::Read } else { UseKind::Move };
+                self.check_place_roots(&[(id, vec![])], kind)?;
                 if copy {
                     self.transfer_loans(id, dest, true);
                 } else {
@@ -3956,6 +3968,41 @@ impl<'a> BChecker<'a> {
         self.check_expr(arg, Ctx::Read, Dest::Transient)
     }
 
+    /// v4.12: the parameter types of the free function `name` (an
+    /// inherent method included), for `check_call_arg`. Empty when
+    /// the function returns something that holds a reference: the
+    /// result may borrow from an argument, so a `&mut` argument
+    /// stays a move there and must be reborrowed by hand.
+    fn reborrow_params(&self, name: &str) -> Vec<Ty> {
+        match self.info.fns.get(name) {
+            Some(sig) if !contains_ref(&sig.ret) => {
+                sig.params.iter().map(|(_, t)| t.clone()).collect()
+            }
+            _ => vec![],
+        }
+    }
+
+    /// v4.12: a call argument. A `&mut T` variable passed where the
+    /// parameter is a reference is reborrowed for the call, exactly
+    /// as if `&mut *v` (or `&*v` for a `&T` parameter) had been
+    /// written, so `v` stays usable afterwards. Anything else moves.
+    fn check_call_arg(
+        &mut self,
+        arg: &Expr,
+        param: Option<&Ty>,
+    ) -> Result<(), BorrowError> {
+        if let (Expr::Ident(_), Some(Ty::Ref { mutable, .. })) = (arg, param) {
+            if matches!(self.expr_ty(arg), Ty::Ref { mutable: true, .. }) {
+                let place = Expr::Unary {
+                    op: UnOp::Deref,
+                    expr: Box::new(arg.clone()),
+                };
+                return self.check_borrow(&place, *mutable, Dest::Transient);
+            }
+        }
+        self.check_expr(arg, Ctx::Move, Dest::Transient)
+    }
+
     /// A call: `println!`/`print!`/`panic!` only read their arguments;
     /// `vec!` and enum variant constructors store theirs into the
     /// result (so the destination propagates); a plain function call
@@ -4144,8 +4191,9 @@ impl<'a> BChecker<'a> {
                     return Ok(());
                 }
             }
-            for arg in args {
-                self.check_expr(arg, Ctx::Move, Dest::Transient)?;
+            let params = self.reborrow_params(name);
+            for (i, arg) in args.iter().enumerate() {
+                self.check_call_arg(arg, params.get(i))?;
             }
             return Ok(());
         }
@@ -5438,6 +5486,51 @@ fn main() {
     }
 
     #[test]
+    fn call_arguments_reborrow() {
+        assert_borrow_ok(
+            r#"
+fn add(v: &mut Vec<i64>) { v.push(1); }
+fn size(v: &Vec<i64>) -> i32 { return v.len(); }
+fn run(v: &mut Vec<i64>) -> i32 { add(v); add(v); let n = size(v); add(v); return n; }
+"#,
+        );
+        // Two `&mut` arguments from the same variable still alias.
+        assert_borrow_err(
+            r#"
+fn two(a: &mut Vec<i64>, b: &mut Vec<i64>) { a.push(1); }
+fn run(v: &mut Vec<i64>) { two(v, v); }
+"#,
+            "cannot borrow `v` as mutable more than once",
+        );
+        // An element loan taken through the reference blocks the call,
+        // with the reborrow written by hand too (4.11 accepted that).
+        assert_borrow_err(
+            r#"
+fn add(v: &mut Vec<i64>) { v.push(1); }
+fn run(v: &mut Vec<i64>) { let r = &v[0]; add(&mut *v); println!("{}", *r); }
+"#,
+            "borrowed as immutable",
+        );
+        // A result that holds a reference keeps the argument moved.
+        assert_borrow_err(
+            r#"
+fn pick(v: &mut Vec<i64>) -> &mut Vec<i64> { return v; }
+fn run(v: &mut Vec<i64>) { let a = pick(v); let b = pick(v); a.push(1); b.push(1); }
+"#,
+            "use of moved value `v`",
+        );
+    }
+
+    #[test]
+    fn copy_while_shared_borrowed() {
+        assert_borrow_ok("fn main() { let x = 7; let r = &x; let y = x; println!(\"{} {}\", y, *r); }");
+        assert_borrow_err(
+            "fn main() { let mut x = 7; let r = &mut x; let y = x; *r = 8; println!(\"{}\", y); }",
+            "because it is mutably borrowed",
+        );
+    }
+
+    #[test]
     fn fixture_ownership_errors() {
         for (path, needle) in [
             ("tests/ownership_errors/use_after_move.fer", "use of moved value `s`"),
@@ -5461,6 +5554,7 @@ fn main() {
             ("tests/ownership_errors/vec_use_after_move.fer", "use of moved value `v`"),
             ("tests/ownership_errors/slice_use_after_move.fer", "use of moved value `s`"),
             ("tests/ownership_errors/return_slice_of_vec.fer", "cannot return a reference into `v`"),
+            ("tests/ownership_errors/index_loan_through_ref.fer", "cannot borrow `v` as mutable because it is also borrowed as immutable"),
         ] {
             match borrowcheck_file(path) {
                 Ok(()) => panic!("{path} should fail to borrowcheck"),

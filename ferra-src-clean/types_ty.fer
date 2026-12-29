@@ -750,7 +750,8 @@ pub fn ty_match(tys: &Vec<i32>, tych: &Vec<i32>, a: i32, b: i32) -> bool {
 
 // `ty_match`, plus the B0c `&Vec<T>` -> `&[T]` coercion at value
 // positions (mirrors `types_match_or_coerce`), plus the v3.1.0
-// `*mut T` -> `*const T` coercion.
+// `*mut T` -> `*const T` coercion, plus the v4.12 `&mut T` -> `&T`
+// coercion (not for `[T]` / `str`, whose references are views).
 pub fn ty_match_or_coerce(tys: &Vec<i32>, tych: &Vec<i32>, actual: i32, expected: i32) -> bool {
     if ty_match(tys, tych, actual, expected) {
         return true;
@@ -766,6 +767,13 @@ pub fn ty_match_or_coerce(tys: &Vec<i32>, tych: &Vec<i32>, actual: i32, expected
     // actual `&Vec<X>`, expected `&[X]` (both immutable).
     if ty_kind(tys, actual) != TY_REF || ty_kind(tys, expected) != TY_REF {
         return false;
+    }
+    if ty_b(tys, actual) == 1 && ty_b(tys, expected) == 0 {
+        let mi = ty_a(tys, actual);
+        if ty_kind(tys, mi) == TY_SLICE || ty_kind(tys, mi) == TY_STR {
+            return false;
+        }
+        return ty_eq(tys, tych, mi, ty_a(tys, expected));
     }
     if ty_b(tys, actual) != 0 || ty_b(tys, expected) != 0 {
         return false;

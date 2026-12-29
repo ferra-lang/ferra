@@ -1,0 +1,12 @@
+fn put<T>(v: &mut Vec<T>, x: T) {
+    v.push(x);
+}
+
+fn grow(v: &Vec<i64>) {
+    put(v, 5i64);
+}
+
+fn main() {
+    let v: Vec<i64> = Vec::new();
+    grow(&v);
+}
