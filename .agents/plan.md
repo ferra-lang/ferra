@@ -1,7 +1,8 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-27. Current version: **4.11.0** (gaps batch: Windows CI stub, `HashMap::entries`, ui widgets, `std::time`/`std::io` on Windows + macOS ARM64, closures; release pending CI; v4.10.1/v4.10.0 remain unreleased, v4.9.0 was previously released).
+Updated: 2026-12-29. Current version: **4.12.0** (local branch
+`ergonomics-4.12`, not pushed/released; before it 4.11.0: gaps batch: Windows CI stub, `HashMap::entries`, ui widgets, `std::time`/`std::io` on Windows + macOS ARM64, closures; release pending CI; v4.10.1/v4.10.0 remain unreleased, v4.9.0 was previously released).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
 (atomics, `sleep`/`yield_now`, scoped threads, channel
@@ -22,9 +23,11 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 - **Ergonomics batch (v4.12, 2026-12-29, local commits on
   `ergonomics-4.12`, not pushed/released):** `&mut` argument
   reborrow, `&mut T` -> `&T`, open literals, `&String` indexing,
-  copies while shared-borrowed, two soundness fixes. Both compilers.
-  Linux: `cargo test` 581/581 in the main binary, all integration
-  suites pass; stage-2 == stage-3 (7,059,392 bytes); gates fib 55,
+  copies while shared-borrowed, two soundness fixes, endless loop on a
+  reassigned reference. Both compilers. Faster x86-64 code in
+  `elf.rs`/`regalloc.rs` only (simulator 2715 -> 1116 ms).
+  Linux: `cargo test` 583/583 in the main binary, all integration
+  suites pass; stage-2 == stage-3 (7,060,192 bytes); gates fib 55,
   wc 4 13 75, threads 5050 / 4000. Design `docs/design/V4.12.md`.
 
 - **`std::net` on Windows x86-64 (Winsock) implemented +

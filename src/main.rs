@@ -4170,6 +4170,19 @@ mod tests {
     }
 
     #[test]
+    fn e2e_ref_reassigned() {
+        // v4.12: a reference variable assigned twice sent the
+        // optimiser into an endless loop (found in 4.11).
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/ref_reassigned.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "7 3\n1 2 3 4\n10 20 30 40\n1 2 3 4\n20\n");
+        assert!(stderr.is_empty());
+        let (_, stderr, code) = build_and_run_fixture("tests/ownership.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+    }
+
+    #[test]
     fn e2e_regalloc_operands() {
         // v4.12: constant operands, fused index loads/stores and the
         // call-free registers; values checked against Python.

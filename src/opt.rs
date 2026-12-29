@@ -1106,9 +1106,16 @@ fn mark_indirect_uses(f: &IrFn, use_count: &mut [u32]) {
             if let IrInstr::Copy { dest, src } = ins {
                 if (*src as usize) < n && (*dest as usize) < n {
                     let r = addr_root[*src as usize];
-                    if r >= 0 && addr_root[*dest as usize] != r {
+                    let have = addr_root[*dest as usize];
+                    if r >= 0 && have < 0 {
                         addr_root[*dest as usize] = r;
                         grew = true;
+                    } else if r >= 0 && have != r {
+                        // `dest` may point to either (`m = &mut a;
+                        // m = &mut b;`): keep the first root and
+                        // give up on the other. Overwriting it here
+                        // made the two copies alternate forever.
+                        escape[r as usize] = true;
                     }
                 }
             }

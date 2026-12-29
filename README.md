@@ -4,7 +4,7 @@
 
 **A self-hosted, memory-safe systems programming language with a native-code toolchain.**
 
-![version](https://img.shields.io/badge/version-4.11.0-orange)
+![version](https://img.shields.io/badge/version-4.12.0-orange)
 ![targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64%20%7C%20FerOS-blue)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
@@ -103,7 +103,7 @@ Requires a stable Rust toolchain.
 git clone https://github.com/ferra-lang/ferra
 cd ferra
 cargo build --release
-./target/release/ferra --version  # ferra 4.11.0
+./target/release/ferra --version  # ferra 4.12.0
 ```
 
 ## Quick start

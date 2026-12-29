@@ -1,0 +1,44 @@
+// A reference variable assigned more than once, directly and through
+// copies. Ferra 4.11 never finished compiling this.
+struct Quad {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+fn show(q: &Quad) {
+    println!("{} {} {} {}", q.a, q.b, q.c, q.d);
+}
+
+fn main() {
+    let mut x: i64 = 1;
+    let mut y: i64 = 2;
+    let mut m = &mut x;
+    *m = 7;
+    m = &mut y;
+    *m = 3;
+    println!("{} {}", x, y);
+
+    let p = Quad { a: 1, b: 2, c: 3, d: 4 };
+    let q = Quad { a: 10, b: 20, c: 30, d: 40 };
+    let mut r = &p;
+    show(r);
+    r = &q;
+    show(r);
+    r = &p;
+    show(r);
+
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    let mut s = &x;
+    while i < 3 {
+        total = total + *s;
+        s = &total;
+        if i == 0 {
+            s = &y;
+        }
+        i = i + 1;
+    }
+    println!("{}", total);
+}
