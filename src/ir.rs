@@ -5708,6 +5708,15 @@ impl FnLower {
                 // corrupting the remaining slots.)
                 if let IrTy::Ptr(inner) = &aty {
                     let inner = (**inner).clone();
+                    // The type checker rejects this for a plain
+                    // `&mut String`; a generic `&mut T` with
+                    // `T = String` only shows up here.
+                    if inner == IrTy::String {
+                        return err(
+                            "cannot assign to a whole `String` through `&mut String`; return the new `String` instead"
+                                .to_string(),
+                        );
+                    }
                     self.emit_store_value_through(at, src, &inner);
                     return Ok(());
                 }

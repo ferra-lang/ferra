@@ -257,7 +257,7 @@ ferra-src/         Ferra-written compiler, first lineage, kept for bootstrap fix
 tests/             End-to-end .fer programs, formatter goldens, borrow-error cases, LSP sessions, package fixtures
 examples/          CLI tools written in Ferra: wc, grep, wordfreq, srep, sortuniq
 packages/          Libraries (http, json, regex, dns, crypto, tls, ui, pg, redis, smtp, websocket, datetime, log,
-                   encoding, gzip, csv, xml, uuid) and demos (hello-server, tls-server, ui-demo, wc, …)
+                   encoding, gzip, csv, xml, uuid, win32) and demos (hello-server, tls-server, ui-demo, wc, …)
 editors/vscode/    VS Code extension
 tooling/           Installers (install.sh, install.ps1)
 bench/             Benchmark runner and recorded results

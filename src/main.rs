@@ -468,6 +468,8 @@ struct Flags {
     /// `[windows] icon` of the selected package (resolved path);
     /// only used by the windows-x86_64 writer.
     windows_icon: Option<PathBuf>,
+    /// `[windows] subsystem = "gui"` of the selected package.
+    windows_gui: bool,
     /// v2.0 project mode: path to a `ferra.toml` file.
     manifest_path: Option<String>,
     /// v2.0 project mode: `-p <package>` (workspace member).
@@ -1118,7 +1120,7 @@ fn build_program(
                 Some(p) => Some(fs::read(p).map_err(|e| format!("error: cannot read icon {}: {e}", p.display()))?),
                 None => None,
             };
-            elf::emit_windows(&ir_prog, icon.as_deref()).map_err(|e| format!("error: codegen: {e}"))?
+            elf::emit_windows(&ir_prog, icon.as_deref(), flags.windows_gui).map_err(|e| format!("error: codegen: {e}"))?
         } else if flags.target.is_macos_arm64() {
             let ident = output
                 .file_stem()
@@ -1961,6 +1963,7 @@ fn run_one_package(
         bflags.windows_icon = graph
             .get(&selected_norm)
             .and_then(|p| p.manifest.windows_icon.as_ref().map(|i| p.dir.join(i)));
+        bflags.windows_gui = graph.get(&selected_norm).is_some_and(|p| p.manifest.windows_gui);
         match build_program(&prog, &spec.root.display().to_string(), &bflags) {
             Ok(built_res) => {
                 eprintln!("built {}", resolve::display_path(&built_res.output));
@@ -7027,6 +7030,39 @@ mod tests {
             .args(args)
             .output()
             .expect("run the .exe under wine")
+    }
+
+    #[test]
+    fn windows_subsystem_from_manifest() {
+        let pe_subsystem = |gui: bool| -> u16 {
+            let prog = parse_and_check("tests/fib.fer").unwrap();
+            let dir = env::temp_dir().join(format!("ferra-win-sub-{}-{gui}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let flags = Flags {
+                output: Some(dir.join("prog.exe").to_string_lossy().into_owned()),
+                target: Target::WindowsX86_64,
+                windows_gui: gui,
+                ..Default::default()
+            };
+            let built = build_program(&prog, "tests/fib.fer", &flags).unwrap();
+            let b = fs::read(&built.output).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+            u16::from_le_bytes(b[pe + 24 + 68..pe + 24 + 70].try_into().unwrap())
+        };
+        assert_eq!(pe_subsystem(false), 3);
+        assert_eq!(pe_subsystem(true), 2);
+
+        let parse = |win: &str| {
+            manifest::parse_manifest_text(
+                &format!("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"1\"\n{win}"),
+                Path::new("ferra.toml"),
+            )
+        };
+        assert!(!parse("").unwrap().windows_gui);
+        assert!(!parse("[windows]\nsubsystem = \"console\"\n").unwrap().windows_gui);
+        assert!(parse("[windows]\nsubsystem = \"gui\"\n").unwrap().windows_gui);
+        assert!(parse("[windows]\nsubsystem = \"tray\"\n").is_err());
     }
 
     /// Parse the PE headers of a built `.exe` in Rust (no

@@ -92,11 +92,14 @@ pub fn emit(prog: &IrProgram) -> Result<Vec<u8>, String> {
 /// `icon` (the bytes of a `.ico`, from `[windows] icon`) adds a `.rsrc`
 /// section with RT_ICON + RT_GROUP_ICON id 1; `None` keeps the image
 /// byte-identical to builds without it.
-pub fn emit_windows(prog: &IrProgram, icon: Option<&[u8]>) -> Result<Vec<u8>, String> {
+/// `gui` (`[windows] subsystem = "gui"`) marks the image as a window
+/// program: Windows opens no console for it.
+pub fn emit_windows(prog: &IrProgram, icon: Option<&[u8]>, gui: bool) -> Result<Vec<u8>, String> {
     // `std::net` works on Windows via `ws2_32.dll` (docs/design/NET.md
     // §1.9, implemented 2026-12-17): the `emit_net_*_win` helpers.
     let mut e = Emitter::new_for(OsTarget::Windows);
     e.win_icon = icon.map(|b| b.to_vec());
+    e.win_gui = gui;
     e.emit_program(prog);
     e.finish(prog)
 }
@@ -356,6 +359,8 @@ struct Emitter {
     feros_heap: u64,
     /// Windows: bytes of the `.ico` to embed as `.rsrc` (see `emit_windows`).
     win_icon: Option<Vec<u8>>,
+    /// Windows subsystem 2 (GUI) instead of 3 (console).
+    win_gui: bool,
     code: Vec<u8>,
     /// Code symbol name -> offset in `code`.
     syms: HashMap<String, usize>,
@@ -411,6 +416,7 @@ impl Emitter {
             target,
             feros_heap: FEROS_HEAP_SIZE,
             win_icon: None,
+            win_gui: false,
             code: Vec::new(),
             syms: HashMap::new(),
             labels: HashMap::new(),
@@ -1458,6 +1464,7 @@ impl Emitter {
                 rdata_rva,
                 idata_rva,
                 rsrc.as_ref().map(|(b, r)| (b.as_slice(), *r)),
+                self.win_gui,
             ));
         }
         // Align `.rodata` to 16 bytes: its tail holds the
@@ -1967,6 +1974,7 @@ fn write_pe(
     rdata_rva: u64,
     idata_rva: u64,
     rsrc: Option<(&[u8], u64)>,
+    gui: bool,
 ) -> Vec<u8> {
     let nsec: u64 = if rsrc.is_some() { 4 } else { 3 };
     let headers_size = align_up(0x80 + 4 + 20 + 240 + nsec * 40, PE_FILE_ALIGN);
@@ -2025,7 +2033,7 @@ fn write_pe(
     put_u32(&mut out, o + 56, size_of_image); // SizeOfImage
     put_u32(&mut out, o + 60, headers_size as u32); // SizeOfHeaders
     put_u32(&mut out, o + 64, 0); // CheckSum (optional for executables)
-    put_u16(&mut out, o + 68, 3); // Subsystem: console
+    put_u16(&mut out, o + 68, if gui { 2 } else { 3 }); // Subsystem: GUI / console
     put_u16(&mut out, o + 70, 0x8160); // DllCharacteristics: NX + ASLR + ...
     // 64 MiB reserve (virtual only): Ferra frames run to
     // hundreds of KiB (one 8-byte slot per temp), so the old

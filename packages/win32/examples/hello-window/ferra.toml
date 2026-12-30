@@ -1,0 +1,15 @@
+[package]
+name = "hello-window"
+version = "0.1.0"
+edition = "1"
+
+[dependencies]
+win32 = { path = "../.." }
+
+[[bin]]
+name = "hello-window"
+path = "src/main.fer"
+
+# No console window behind the program.
+[windows]
+subsystem = "gui"

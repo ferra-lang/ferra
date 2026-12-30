@@ -3479,6 +3479,17 @@ impl Checker {
                 expr,
             } => {
                 let t = self.infer(expr, None)?;
+                // A `&mut String` value is the heap text pointer
+                // itself, not the address of the variable holding
+                // it (see `lower_ref`), so there is no slot to
+                // store a new String into: the old code wrote the
+                // new pointer over the caller's text.
+                if matches!(&t, Ty::Ref { mutable: true, inner } if **inner == Ty::String) {
+                    return self.err(
+                        "cannot assign to a whole `String` through `&mut String`: the reference points at the text, not at the variable holding it; return the new `String` instead, or pass a `&mut` struct and assign its field"
+                            .to_string(),
+                    );
+                }
                 match t {
                     Ty::Ref {
                         mutable: true, ..
@@ -11064,6 +11075,15 @@ fn main() {
         assert_err(
             "fn main() { let v = vec![1]; let mut s = &v; s[0] = 2; }",
             "cannot assign through an immutable reference",
+        );
+        // `*s = ...` through a `&mut String` overwrote the caller's
+        // text with a pointer; a struct field through `&mut` works.
+        assert_err(
+            "fn f(s: &mut String) { *s = String::from(\"b\"); } fn main() { let mut a = String::from(\"a\"); f(&mut a); }",
+            "cannot assign to a whole `String` through `&mut String`",
+        );
+        assert_ok(
+            "struct S { n: String } fn f(s: &mut S) { s.n = String::from(\"b\"); *s = S { n: String::from(\"c\") }; } fn main() { let mut a = S { n: String::from(\"a\") }; f(&mut a); }",
         );
         // A bare slice `v[a..b]` is not a `&[T]` value on its own.
         assert_err(

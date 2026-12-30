@@ -4110,6 +4110,12 @@ fn tc_check_assignable(p: &Program, ck: &mut Vec<i32>, em: &mut Vec<String>, tys
             tc_fail(&mut *ck, &mut *em, p, target, "cannot assign through an immutable reference".to_string());
             return;
         }
+        // A `&mut String` is the text pointer itself, so there is
+        // no slot to store a new String into.
+        if ty_kind(&*tys, t) == TY_REF && ty_kind(&*tys, ty_a(&*tys, t)) == TY_STRING {
+            tc_fail(&mut *ck, &mut *em, p, target, "cannot assign to a whole `String` through `&mut String`: the reference points at the text, not at the variable holding it; return the new `String` instead, or pass a `&mut` struct and assign its field".to_string());
+            return;
+        }
         // `&mut` / `Box` / error / other: ok here (infer of the
         // target reports a bad dereference).
         return;

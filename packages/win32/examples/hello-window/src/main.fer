@@ -1,0 +1,104 @@
+// A window with a button that runs a command and shows its output.
+// `--selftest` checks the package without anyone clicking and exits 0.
+
+fn check(name: &str, ok: bool, log: &mut Vec<String>) -> i32 {
+    let word = if ok { "ok  " } else { "FAIL" };
+    log.push(format!("{} {}", word, name));
+    if ok {
+        return 0;
+    }
+    return 1;
+}
+
+fn selftest(w: &mut win32::Win) -> i32 {
+    let mut log: Vec<String> = Vec::new();
+    let mut bad = 0;
+    let dir = format!("{}\\", win32::win_env(&mut *w, "TEMP"));
+    let f = format!("{}ferra-win32-thử.txt", dir);
+    bad += check("write", win32::win_file_write(&mut *w, &f, "một\nhai"), &mut log);
+    bad += check("exists", win32::win_file_exists(&mut *w, &f), &mut log);
+    bad += check("read", win32::win_utf8(&win32::win_file_tail(&mut *w, &f, 1000)) == "một\nhai", &mut log);
+    bad += check("tail", win32::win_utf8(&win32::win_file_tail(&mut *w, &f, 3)) == "hai", &mut log);
+    let _e = win32::win_env_set(&mut *w, "FERRA_WIN32", "xin chao");
+    let p = win32::win_spawn(&mut *w, "cmd.exe /c \"echo %FERRA_WIN32%& cd& exit 7\"", &dir, &f, 0);
+    let mut code: i64 = -1;
+    let mut n = 0;
+    while code < 0 && n < 500 {
+        let _s = win32::win(&mut *w, "Sleep", &vec![10 as i64]);
+        code = win32::win_exit_code(&mut *w, &p);
+        n += 1;
+    }
+    bad += check("exit code", code == 7, &mut log);
+    let out = win32::win_utf8(&win32::win_file_tail(&mut *w, &f, 1000));
+    bad += check("child output", out.starts_with("xin chao\r\n"), &mut log);
+    bad += check("delete", win32::win_file_delete(&mut *w, &f), &mut log);
+    let job = win32::win_job_new(&mut *w);
+    let q = win32::win_spawn(&mut *w, "ping.exe -n 60 127.0.0.1", "", "", job);
+    bad += check("running", q.handle != 0 && win32::win_exit_code(&mut *w, &q) == -1, &mut log);
+    win32::win_job_kill(&mut *w, job);
+    let _s = win32::win(&mut *w, "Sleep", &vec![200 as i64]);
+    bad += check("job kill", win32::win_exit_code(&mut *w, &q) == 1, &mut log);
+    let none = win32::win_spawn(&mut *w, "no-such-program.exe", "", "", 0);
+    bad += check("missing program", none.handle == 0, &mut log);
+    let mut text = String::from("");
+    for line in log {
+        text = format!("{}{}\n", text, line);
+    }
+    let _l = win32::win_file_write(&mut *w, &format!("{}ferra-win32-selftest.txt", dir), &text);
+    return bad;
+}
+
+fn main() {
+    let mut w = win32::win_open();
+    if w.error.len() > 0 {
+        eprintln!("{}", w.error);
+        return;
+    }
+    let args = std::env::args();
+    if args.len() > 1 && args[1] == "--selftest" {
+        let bad = selftest(&mut w);
+        win32::win_exit(&mut w, bad);
+    }
+    let mut o = win32::win_window(&mut w, "Ferra — xin chào", 520, 320);
+    let out = format!("{}\\ferra-hello.txt", win32::win_env(&mut w, "TEMP"));
+    let mut text = String::from("Bấm nút để xem phiên bản Windows.");
+    let mut p = win32::Proc { handle: 0, pid: 0 };
+    let mut hot = false;
+    let mut draw = true;
+    loop {
+        let d = o.dpi;
+        let (bx, by, bw, bh) = (24 * d / 96, 72 * d / 96, 180 * d / 96, 40 * d / 96);
+        if draw {
+            let (cw, ch) = (o.w, o.h);
+            win32::win_rect(&mut w, &mut o, 0, 0, cw, ch, win32::win_rgb(20, 24, 31));
+            win32::win_text(&mut w, &mut o, bx, 16 * d / 96, cw - 2 * bx, 40 * d / 96, "Cửa sổ viết bằng Ferra", "Segoe UI", 22 * d / 96, 600, win32::win_rgb(242, 244, 248), win32::LEFT);
+            win32::win_round(&mut w, &mut o, bx, by, bw, bh, 8 * d / 96, if hot { win32::win_rgb(59, 130, 246) } else { win32::win_rgb(37, 99, 235) }, win32::win_rgb(37, 99, 235));
+            win32::win_text(&mut w, &mut o, bx, by, bw, bh, "Chạy lệnh", "Segoe UI", 15 * d / 96, 600, win32::win_rgb(255, 255, 255), win32::CENTER);
+            win32::win_text_wrap(&mut w, &mut o, bx, by + bh + bx, cw - 2 * bx, ch - by - bh - 2 * bx, &text, "Segoe UI", 15 * d / 96, 400, win32::win_rgb(182, 191, 204));
+            win32::win_show(&mut w, &o);
+            draw = false;
+        }
+        let e = win32::win_event(&mut w, &mut o, 100);
+        if e.kind == win32::EV_CLOSE {
+            break;
+        }
+        if e.kind == win32::EV_PAINT || e.kind == win32::EV_SIZE {
+            draw = true;
+        }
+        if e.kind == win32::EV_MOVE || e.kind == win32::EV_DOWN {
+            let over = e.x >= bx && e.x < bx + bw && e.y >= by && e.y < by + bh;
+            if over != hot {
+                hot = over;
+                draw = true;
+            }
+            if over && e.kind == win32::EV_DOWN && p.handle == 0 {
+                p = win32::win_spawn(&mut w, "cmd.exe /c ver", "", &out, 0);
+            }
+        }
+        if p.handle != 0 && win32::win_exit_code(&mut w, &p) >= 0 {
+            text = win32::win_utf8(&win32::win_file_tail(&mut w, &out, 4000));
+            p = win32::Proc { handle: 0, pid: 0 };
+            draw = true;
+        }
+    }
+}

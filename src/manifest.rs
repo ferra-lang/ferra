@@ -299,6 +299,9 @@ pub struct Manifest {
     /// in the windows-x86_64 exe; relative to the manifest directory.
     /// Ignored on other targets.
     pub windows_icon: Option<String>,
+    /// `[windows] subsystem = "gui"` (default `"console"`): no console
+    /// window for the windows-x86_64 exe.
+    pub windows_gui: bool,
     /// Path of the manifest file, as passed to the parser.
     pub path: PathBuf,
     /// Directory containing the manifest.
@@ -912,6 +915,7 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         has_package: pkg_sec.is_some(),
         freestanding: false,
         windows_icon: None,
+        windows_gui: false,
         path: path.to_path_buf(),
         dir: path
             .parent()
@@ -1178,12 +1182,19 @@ pub fn parse_manifest_text(text: &str, path: &Path) -> Result<Manifest, String> 
         }
     }
     if let Some(win) = section(&sections, "windows") {
-        check_keys(win, &["icon"], path)?;
+        check_keys(win, &["icon", "subsystem"], path)?;
         if let Some((i, line)) = get_str(win, "icon", path)? {
             if i.is_empty() {
                 return Err(parse_error(path, line, "icon must not be empty"));
             }
             manifest.windows_icon = Some(i.to_string());
+        }
+        if let Some((s, line)) = get_str(win, "subsystem", path)? {
+            manifest.windows_gui = match s {
+                "gui" => true,
+                "console" => false,
+                _ => return Err(parse_error(path, line, "subsystem must be \"console\" or \"gui\"")),
+            };
         }
     }
     if let Some(lib) = section(&sections, "lib") {
