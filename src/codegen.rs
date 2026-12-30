@@ -1218,6 +1218,16 @@ fn emit_instr(out: &mut String, prog: &IrProgram, ins: &IrInstr, freestanding: b
             writeln!(out, "    cvtss2sd %xmm0, %xmm0").unwrap();
             writeln!(out, "    movsd %xmm0, {}", slot(*dest)).unwrap();
         }
+        IrInstr::FloatToBits32 { dest, src } => {
+            writeln!(out, "    movsd {}, %xmm0", slot(*src)).unwrap();
+            writeln!(out, "    cvtsd2ss %xmm0, %xmm0").unwrap();
+            writeln!(out, "    movsd %xmm0, {}", slot(*dest)).unwrap();
+        }
+        IrInstr::Bits32ToFloat { dest, src } => {
+            writeln!(out, "    movsd {}, %xmm0", slot(*src)).unwrap();
+            writeln!(out, "    cvtss2sd %xmm0, %xmm0").unwrap();
+            writeln!(out, "    movsd %xmm0, {}", slot(*dest)).unwrap();
+        }
         IrInstr::StrConst { dest, label } => {
             writeln!(out, "    lea {label}(%rip), %rax").unwrap();
             writeln!(out, "    mov %rax, {}", slot(*dest)).unwrap();

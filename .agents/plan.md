@@ -20,6 +20,11 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-15)
 
+- **AVX, packed `f32`, branch moves (2026-12-31, branch `win-gui`, not
+  pushed):** `docs/design/V4.12.md` §15, Rust compiler only. Linux
+  `cargo test`: 595 unit + 87 integration tests, 0 failed; gates 55, 5050,
+  4000; stage-2 == stage-3 (4,299,400 bytes).
+
 - **Faster x86-64 code (2026-12-31, branch `win-gui`, not pushed):** new
   register allocator, value numbering, live-range splitting, larger inlining
   limits, in the Rust compiler only (**port to the Ferra-written compiler is
@@ -1097,6 +1102,16 @@ and method: `docs/BENCHMARK.md`; raw record: `bench/results.json`.
 
 ## Known limits
 
+- Found while writing a bot and its neural net in Ferra (2026-12-31), open:
+  `u64` compares, divides and prints as `i64`; every `Vec` element takes 8
+  bytes, also `u8`; `Vec` has no `clone`, `clear` or `[x; n]` form; no `|=`,
+  no `drop()`; `let r = &x.field` of an array becomes a slice; `&raw mut v[0]`
+  is refused when `v` is a `&mut Vec` parameter; reading a field or an index
+  of a call's result never frees the rest; a moved argument is not freed when
+  a later argument returns early with `?`; a module function hides a local
+  closure of the same name; all threads share one allocator lock, so programs
+  that allocate a lot gain little from more threads; `ferra fmt` can add a
+  stray comma.
 - Windows x86-64 and macOS x86-64 / aarch64 as extra targets; no GUI/web/network in core
 - Windows: console subsystem only, unsigned `.exe`, no `--emit-asm`,
   no `ferra run` for Windows binaries on Linux; thread stack is the

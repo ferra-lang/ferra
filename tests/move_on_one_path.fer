@@ -1,0 +1,69 @@
+// move_on_one_path.fer — a value moved on one path only: the path that
+// leaves by `break`/`continue`/`return` does not poison what follows,
+// and the paths that kept the value free it exactly once.
+// Expected output:
+//   ok 3 2
+//   800000
+enum Link {
+    Open(std::net::TcpListener),
+    Closed(String),
+}
+
+fn take(s: String) -> i32 {
+    return s.len() as i32;
+}
+
+// Leaves the loop with the value moved, or uses it afterwards.
+fn leave(n: i32) -> i32 {
+    let mut total = 0;
+    for i in 0..3 {
+        let s = format!("{}", i);
+        if i == n {
+            total += take(s);
+            continue;
+        }
+        total += s.len() as i32;
+    }
+    return total;
+}
+
+fn some(i: i32) -> i32 {
+    let s = format!("value number {}", i % 10);
+    if i % 2 == 0 {
+        return take(s) - 13;
+    }
+    let t = format!("value number {}", i % 10);
+    if i % 3 == 0 {
+        take(t);
+    }
+    return s.len() as i32 - 11;
+}
+
+fn open() -> Link {
+    match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => {
+            return Link::Open(l);
+        }
+        Err(e) => {
+            return Link::Closed(e);
+        },
+    }
+}
+
+fn main() {
+    let mut opened = 0;
+    for i in 0..2 {
+        match open() {
+            Link::Open(l) => {
+                opened += 1;
+            }
+            Link::Closed(e) => println!("closed {}", e),
+        }
+    }
+    println!("ok {} {}", leave(1), opened);
+    let mut total = 0;
+    for i in 0..400000 {
+        total += some(i);
+    }
+    println!("{}", total);
+}

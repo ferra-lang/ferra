@@ -1,0 +1,47 @@
+// avx_float32.fer — AVX in `asm!` and packed `f32` through raw
+// pointers. Expected output:
+//   1.5 -2.25
+//   9 18 27 36 45 54 63 72
+//   3 4
+const HALF: f64 = 0.5;
+
+fn main() {
+    let mut words: Vec<i64> = Vec::new();
+    for i in 0..12 {
+        words.push(0i64);
+    }
+    let at = unsafe {
+        (&raw mut words[0]) as i64
+    };
+    let p = at as *mut f32;
+    unsafe {
+        p.write((HALF * 3.0) as f32);
+        p.add(1).write((0.0 - 2.25) as f32);
+        println!("{} {}", p.read(), p.add(1).read());
+        for i in 0..8 {
+            p.add(i as usize).write((i + 1) as f32);
+        }
+        p.add(8).write(9.0f32);
+        p.add(9).write(16.0f32);
+        asm!(
+            "vmovups ymm0, [rdx]\nvbroadcastss ymm9, [rdx+32]\nvmulps ymm0, ymm0, ymm9\nvmovups [rdx], ymm0\nvmovss xmm1, [rdx+32]\nvsqrtss xmm1, xmm1, xmm1\nvmovss [rdx+32], xmm1\nvzeroupper",
+            in ("rdx") at,
+        );
+        println!(
+            "{} {} {} {} {} {} {} {}",
+            p.read(),
+            p.add(1).read(),
+            p.add(2).read(),
+            p.add(3).read(),
+            p.add(4).read(),
+            p.add(5).read(),
+            p.add(6).read(),
+            p.add(7).read(),
+        );
+        asm!(
+            "vmovss xmm3, [rdx+36]\nvsqrtss xmm3, xmm3, xmm3\nvmovss [rdx+36], xmm3",
+            in ("rdx") at,
+        );
+        println!("{} {}", p.add(8).read(), p.add(9).read());
+    }
+}

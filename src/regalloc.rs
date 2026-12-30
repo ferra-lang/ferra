@@ -229,6 +229,8 @@ fn is_inline(ins: &IrInstr) -> bool {
         | IrInstr::IntToFloat { .. }
         | IrInstr::FloatToInt { .. }
         | IrInstr::FloatToFloat { .. }
+        | IrInstr::FloatToBits32 { .. }
+        | IrInstr::Bits32ToFloat { .. }
         | IrInstr::StrConst { .. }
         | IrInstr::FnAddr { .. }
         | IrInstr::VTableAddr { .. }
@@ -377,6 +379,8 @@ pub fn pinned_temps(f: &IrFn) -> Vec<bool> {
             | IrInstr::IntToFloat { .. }
             | IrInstr::FloatToInt { .. }
             | IrInstr::FloatToFloat { .. }
+            | IrInstr::FloatToBits32 { .. }
+            | IrInstr::Bits32ToFloat { .. }
             | IrInstr::Un {
                 op: IrUnOp::NegFloat,
                 ..

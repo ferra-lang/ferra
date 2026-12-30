@@ -3329,6 +3329,16 @@ impl Emitter {
                 self.bytes(&[0xF3, 0x0F, 0x5A, 0xC0]); // cvtss2sd
                 self.movsd_xmm_to_slot(0, *dest);
             }
+            IrInstr::FloatToBits32 { dest, src } => {
+                self.movsd_slot_to_xmm(0, *src);
+                self.bytes(&[0xF2, 0x0F, 0x5A, 0xC0]); // cvtsd2ss
+                self.movsd_xmm_to_slot(0, *dest);
+            }
+            IrInstr::Bits32ToFloat { dest, src } => {
+                self.movsd_slot_to_xmm(0, *src);
+                self.bytes(&[0xF3, 0x0F, 0x5A, 0xC0]); // cvtss2sd
+                self.movsd_xmm_to_slot(0, *dest);
+            }
             IrInstr::StrConst { dest, label } => {
                 self.lea_rip(RAX, label);
                 self.mov_reg_to_slot(RAX, *dest);
@@ -15177,6 +15187,8 @@ impl Emitter {
 #[derive(Debug, Clone, PartialEq)]
 enum AsmOp {
     Reg { code: u8, width: u8 },
+    /// `xmm0`..`xmm15` / `ymm0`..`ymm15` (AVX instructions only).
+    Vec { code: u8, wide: bool },
     Cr(u8),
     Imm(i64),
     Mem {
@@ -15297,6 +15309,15 @@ fn parse_asm_op(s: &str) -> Result<AsmOp, String> {
     }
     if let Some((code, width)) = asm_reg_name(&lower) {
         return Ok(AsmOp::Reg { code, width });
+    }
+    for (prefix, wide) in [("xmm", false), ("ymm", true)] {
+        if let Some(code) = lower
+            .strip_prefix(prefix)
+            .and_then(|n| n.parse::<u8>().ok())
+            .filter(|n| *n < 16)
+        {
+            return Ok(AsmOp::Vec { code, wide });
+        }
     }
     // AT&T memory operand: `(%rax)`, `8(%rbp)`, `(%rax,%rcx,8)`.
     if s.contains('(') {
@@ -15677,10 +15698,7 @@ impl AsmEncoder {
         // would emit REX first, so inline the modrm part here by
         // emitting REX/opcode and calling a modrm-only variant).
         let AsmOp::Mem {
-            base,
-            index,
-            scale,
-            disp,
+            base, index, ..
         } = mem
         else {
             unreachable!()
@@ -15690,50 +15708,170 @@ impl AsmEncoder {
         let b = base.map(|c| c >= 8).unwrap_or(false);
         self.rex(w, r, x, b);
         self.bytes(opcode);
-        let need_sib =
-            index.is_some() || matches!(base, Some(4) | Some(12));
-        match (base, *disp) {
-            (None, _) => {
-                if need_sib {
-                    self.b(modrm(0, reg, 4));
-                    let sc = match scale {
-                        1 => 0,
-                        2 => 1,
-                        4 => 2,
-                        8 => 3,
-                        _ => 0,
-                    };
-                    let idx = index.map(|c| c & 7).unwrap_or(4);
-                    self.b((sc << 6) | (idx << 3) | 5);
-                } else {
-                    self.b(modrm(0, reg, 5));
-                }
-                self.u32(*disp as u32);
-            }
-            (Some(base), disp) => {
-                let base7 = base & 7;
-                if disp == 0 && base7 != 5 {
-                    self.b(modrm(0, reg, if need_sib { 4 } else { base7 }));
-                } else if (-128..128).contains(&disp) {
-                    self.b(modrm(1, reg, if need_sib { 4 } else { base7 }));
-                    self.b(disp as u8);
-                } else {
-                    self.b(modrm(2, reg, if need_sib { 4 } else { base7 }));
-                    self.u32(disp as u32);
-                }
-                if need_sib {
-                    let sc = match scale {
-                        1 => 0,
-                        2 => 1,
-                        4 => 2,
-                        8 => 3,
-                        _ => 0,
-                    };
-                    let idx = index.map(|c| c & 7).unwrap_or(4);
-                    self.b((sc << 6) | (idx << 3) | base7);
-                }
-            }
+        self.modrm_tail(reg, mem);
+    }
+
+    /// The modrm byte, SIB byte and displacement of a memory operand.
+    fn modrm_tail(&mut self, reg: u8, mem: &AsmOp) {
+        let AsmOp::Mem {
+            base,
+            index,
+            scale,
+            disp,
+        } = mem
+        else {
+            unreachable!()
+        };
+        let disp = *disp;
+        // (mod, base field, displacement bytes)
+        let (mode, base7, size) = match base {
+            None => (0, 5, 4),
+            Some(b) if disp == 0 && b & 7 != 5 => (0, b & 7, 0),
+            Some(b) if (-128..128).contains(&disp) => (1, b & 7, 1),
+            Some(b) => (2, b & 7, 4),
+        };
+        // Without a base, the short form would be RIP-relative.
+        if index.is_some() || matches!(base, None | Some(4) | Some(12)) {
+            self.b(modrm(mode, reg, 4));
+            let idx = index.map_or(4, |c| c & 7);
+            let sc = scale.trailing_zeros() as u8;
+            self.b((sc << 6) | (idx << 3) | base7);
+        } else {
+            self.b(modrm(mode, reg, base7));
         }
+        match size {
+            0 => {}
+            1 => self.b(disp as u8),
+            _ => self.u32(disp as u32),
+        }
+    }
+
+    /// AVX instructions, Intel operand order. Always the three-byte
+    /// VEX form, so one path covers every register and map.
+    fn encode_avx(&mut self, line: &AsmLine) -> Result<(), String> {
+        let m = line.mnemonic.as_str();
+        let ops = &line.ops;
+        let bad = || format!("bad operands for instruction '{m}' in asm!");
+        if m == "vzeroupper" {
+            check_nops(ops, 0)?;
+            self.bytes(&[0xC5, 0xF8, 0x77]);
+            return Ok(());
+        }
+        if m == "vbroadcastss" {
+            check_nops(ops, 2)?;
+            let AsmOp::Vec { code, wide } = ops[0] else {
+                return Err(bad());
+            };
+            require_mem(&ops[1], m)?;
+            return self.vex(2, 1, 0x18, wide, code, 0, &ops[1]);
+        }
+        // ps, pd, ss, sd select the prefix; the scalar forms use xmm.
+        let Some((stem, suffix)) = m.split_at_checked(m.len().saturating_sub(2))
+        else {
+            return Err(asm_whitelist_err(m));
+        };
+        let pp = match suffix {
+            "ps" => 0,
+            "pd" => 1,
+            "ss" => 2,
+            "sd" => 3,
+            _ => return Err(asm_whitelist_err(m)),
+        };
+        let scalar = pp >= 2;
+        if stem == "vmovu" || stem == "vmov" {
+            if scalar != (stem == "vmov") {
+                return Err(asm_whitelist_err(m));
+            }
+            check_nops(ops, 2)?;
+            let (op, reg, mem) = match (&ops[0], &ops[1]) {
+                (AsmOp::Vec { code, wide }, mem @ AsmOp::Mem { .. }) => {
+                    (0x10, (*code, *wide), mem)
+                }
+                (mem @ AsmOp::Mem { .. }, AsmOp::Vec { code, wide }) => {
+                    (0x11, (*code, *wide), mem)
+                }
+                _ => return Err(bad()),
+            };
+            if scalar && reg.1 {
+                return Err(bad());
+            }
+            return self.vex(1, pp, op, reg.1, reg.0, 0, mem);
+        }
+        // The packed square root has one source, the scalar one two.
+        if stem == "vsqrt" && !scalar {
+            check_nops(ops, 2)?;
+            let AsmOp::Vec { code, wide } = ops[0] else {
+                return Err(bad());
+            };
+            match &ops[1] {
+                AsmOp::Mem { .. } => {}
+                AsmOp::Vec { wide: ws, .. } if *ws == wide => {}
+                _ => return Err(bad()),
+            }
+            return self.vex(1, pp, 0x51, wide, code, 0, &ops[1]);
+        }
+        let op = match stem {
+            "vsqrt" => 0x51,
+            "vand" if !scalar => 0x54,
+            "vxor" if !scalar => 0x57,
+            "vadd" => 0x58,
+            "vmul" => 0x59,
+            "vsub" => 0x5C,
+            "vmin" => 0x5D,
+            "vdiv" => 0x5E,
+            "vmax" => 0x5F,
+            _ => return Err(asm_whitelist_err(m)),
+        };
+        check_nops(ops, 3)?;
+        let (
+            AsmOp::Vec { code: d, wide },
+            AsmOp::Vec { code: a, wide: wa },
+        ) = (&ops[0], &ops[1])
+        else {
+            return Err(bad());
+        };
+        if wa != wide || (scalar && *wide) {
+            return Err(bad());
+        }
+        match &ops[2] {
+            AsmOp::Mem { .. } => {}
+            AsmOp::Vec { wide: wb, .. } if wb == wide => {}
+            _ => return Err(bad()),
+        }
+        self.vex(1, pp, op, *wide, *d, *a, &ops[2])
+    }
+
+    /// `VEX.vvvv.L.pp.map opcode modrm`; `rm` is a vector register or
+    /// a memory operand. `vvvv` is 0 when unused (encoded as 1111).
+    #[allow(clippy::too_many_arguments)]
+    fn vex(
+        &mut self,
+        map: u8,
+        pp: u8,
+        opcode: u8,
+        wide: bool,
+        reg: u8,
+        vvvv: u8,
+        rm: &AsmOp,
+    ) -> Result<(), String> {
+        let (x, b) = match rm {
+            AsmOp::Vec { code, .. } => (false, *code >= 8),
+            AsmOp::Mem { base, index, .. } => (
+                index.is_some_and(|c| c >= 8),
+                base.is_some_and(|c| c >= 8),
+            ),
+            _ => return Err("bad vector operand in asm!".to_string()),
+        };
+        let inv = |on: bool, bit: u8| if on { 0 } else { bit };
+        self.b(0xC4);
+        self.b(inv(reg >= 8, 0x80) | inv(x, 0x40) | inv(b, 0x20) | map);
+        self.b(((!vvvv & 15) << 3) | if wide { 4 } else { 0 } | pp);
+        self.b(opcode);
+        match rm {
+            AsmOp::Vec { code, .. } => self.b(modrm(3, reg, *code)),
+            _ => self.modrm_tail(reg, rm),
+        }
+        Ok(())
     }
 
     /// `opcode /ext` with a register operand (group: F7/FF/F6/FE).
@@ -15766,10 +15904,7 @@ impl AsmEncoder {
             self.b(0x66);
         }
         let AsmOp::Mem {
-            base,
-            index,
-            scale,
-            disp,
+            base, index, ..
         } = mem
         else {
             unreachable!()
@@ -15778,50 +15913,7 @@ impl AsmEncoder {
         let b = base.map(|c| c >= 8).unwrap_or(false);
         self.rex(w, false, x, b);
         self.bytes(opcode);
-        let need_sib =
-            index.is_some() || matches!(base, Some(4) | Some(12));
-        match (base, *disp) {
-            (None, _) => {
-                if need_sib {
-                    self.b(modrm(0, ext, 4));
-                    let sc = match scale {
-                        1 => 0,
-                        2 => 1,
-                        4 => 2,
-                        8 => 3,
-                        _ => 0,
-                    };
-                    let idx = index.map(|c| c & 7).unwrap_or(4);
-                    self.b((sc << 6) | (idx << 3) | 5);
-                } else {
-                    self.b(modrm(0, ext, 5));
-                }
-                self.u32(*disp as u32);
-            }
-            (Some(base), disp) => {
-                let base7 = base & 7;
-                if disp == 0 && base7 != 5 {
-                    self.b(modrm(0, ext, if need_sib { 4 } else { base7 }));
-                } else if (-128..128).contains(&disp) {
-                    self.b(modrm(1, ext, if need_sib { 4 } else { base7 }));
-                    self.b(disp as u8);
-                } else {
-                    self.b(modrm(2, ext, if need_sib { 4 } else { base7 }));
-                    self.u32(disp as u32);
-                }
-                if need_sib {
-                    let sc = match scale {
-                        1 => 0,
-                        2 => 1,
-                        4 => 2,
-                        8 => 3,
-                        _ => 0,
-                    };
-                    let idx = index.map(|c| c & 7).unwrap_or(4);
-                    self.b((sc << 6) | (idx << 3) | base7);
-                }
-            }
-        }
+        self.modrm_tail(ext, mem);
     }
 
     /// Encode one parsed line. `lock` prefixes are only allowed on
@@ -15992,6 +16084,7 @@ impl AsmEncoder {
                     }
                 }
             }
+            _ if m.starts_with('v') => self.encode_avx(line)?,
             _ => return Err(asm_whitelist_err(m)),
         }
         Ok(())
@@ -18031,6 +18124,76 @@ mod tests {
     fn ir_for(src: &str) -> IrProgram {
         let prog = parser::parse(src).unwrap();
         lower(&prog).unwrap()
+    }
+
+    #[test]
+    fn avx_encodings_match_gnu_as() {
+        // Reference bytes: GNU as 2.40 with the `{vex3}` prefix.
+        let cases: &[(&str, &[u8])] = &[
+            ("vzeroupper", &[0xC5, 0xF8, 0x77]),
+            ("vmovups ymm0, [rdx]", &[0xC4, 0xE1, 0x7C, 0x10, 0x02]),
+            (
+                "vmovups ymm12, [r10+224]",
+                &[0xC4, 0x41, 0x7C, 0x10, 0xA2, 0xE0, 0, 0, 0],
+            ),
+            (
+                "vmovups [rcx+rax*4+8192], ymm3",
+                &[0xC4, 0xE1, 0x7C, 0x11, 0x9C, 0x81, 0, 0x20, 0, 0],
+            ),
+            (
+                "vmovupd ymm9, [r9+rcx*8]",
+                &[0xC4, 0x41, 0x7D, 0x10, 0x0C, 0xC9],
+            ),
+            (
+                "vmovss xmm0, [r8+8448]",
+                &[0xC4, 0xC1, 0x7A, 0x10, 0x80, 0, 0x21, 0, 0],
+            ),
+            ("vmovsd [r13], xmm15", &[0xC4, 0x41, 0x7B, 0x11, 0x7D, 0]),
+            (
+                "vbroadcastss ymm8, [r9+rcx*4]",
+                &[0xC4, 0x42, 0x7D, 0x18, 0x04, 0x89],
+            ),
+            ("vandps ymm1, ymm2, ymm3", &[0xC4, 0xE1, 0x6C, 0x54, 0xCB]),
+            ("vxorps ymm7, ymm7, ymm7", &[0xC4, 0xE1, 0x44, 0x57, 0xFF]),
+            (
+                "vaddps ymm9, ymm8, [r12+32]",
+                &[0xC4, 0x41, 0x3C, 0x58, 0x4C, 0x24, 0x20],
+            ),
+            ("vmulpd ymm4, ymm5, ymm14", &[0xC4, 0xC1, 0x55, 0x59, 0xE6]),
+            (
+                "vsubps xmm1, xmm2, [rsp+8]",
+                &[0xC4, 0xE1, 0x68, 0x5C, 0x4C, 0x24, 0x08],
+            ),
+            ("vminps ymm1, ymm2, ymm3", &[0xC4, 0xE1, 0x6C, 0x5D, 0xCB]),
+            (
+                "vmaxps ymm6, ymm7, [r9+r12*4]",
+                &[0xC4, 0x81, 0x44, 0x5F, 0x34, 0xA1],
+            ),
+            (
+                "vdivps ymm10, ymm11, ymm12",
+                &[0xC4, 0x41, 0x24, 0x5E, 0xD4],
+            ),
+            (
+                "vaddss xmm0, xmm0, [r9+rcx*4+768]",
+                &[0xC4, 0xC1, 0x7A, 0x58, 0x84, 0x89, 0, 3, 0, 0],
+            ),
+            ("vsqrtps ymm2, ymm10", &[0xC4, 0xC1, 0x7C, 0x51, 0xD2]),
+            ("vsqrtsd xmm1, xmm2, xmm3", &[0xC4, 0xE1, 0x6B, 0x51, 0xCB]),
+        ];
+        for (text, want) in cases {
+            let got = AsmEncoder::new().encode_template(text).unwrap();
+            assert_eq!(&got, want, "{text}");
+        }
+        for text in [
+            "v",
+            "vfoo ymm0, ymm1",
+            "vandss xmm0, xmm0, xmm1",
+            "vaddps ymm0, xmm1, ymm2",
+            "vaddss ymm0, ymm1, ymm2",
+            "vmovss xmm0, xmm1",
+        ] {
+            assert!(AsmEncoder::new().encode_template(text).is_err(), "{text}");
+        }
     }
 
     #[test]

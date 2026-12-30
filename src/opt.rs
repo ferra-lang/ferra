@@ -170,6 +170,8 @@ pub fn defs(ins: &IrInstr, out: &mut Vec<Temp>) {
         | IrInstr::IntToFloat { dest, .. }
         | IrInstr::FloatToInt { dest, .. }
         | IrInstr::FloatToFloat { dest, .. }
+        | IrInstr::FloatToBits32 { dest, .. }
+        | IrInstr::Bits32ToFloat { dest, .. }
         | IrInstr::StrConst { dest, .. }
         | IrInstr::Copy { dest, .. }
         | IrInstr::Bin { dest, .. }
@@ -250,6 +252,8 @@ pub fn uses(ins: &IrInstr, out: &mut Vec<Temp>) {
         | IrInstr::IntToFloat { src, .. }
         | IrInstr::FloatToInt { src, .. }
         | IrInstr::FloatToFloat { src, .. }
+        | IrInstr::FloatToBits32 { src, .. }
+        | IrInstr::Bits32ToFloat { src, .. }
         | IrInstr::StrFrom { src, .. }
         | IrInstr::BoxNew { src, .. }
         | IrInstr::StrLen { src, .. }
@@ -414,6 +418,8 @@ pub fn map_uses(ins: &mut IrInstr, f: &dyn Fn(Temp) -> Temp) {
         | IrInstr::IntToFloat { src, .. }
         | IrInstr::FloatToInt { src, .. }
         | IrInstr::FloatToFloat { src, .. }
+        | IrInstr::FloatToBits32 { src, .. }
+        | IrInstr::Bits32ToFloat { src, .. }
         | IrInstr::StrFrom { src, .. }
         | IrInstr::BoxNew { src, .. }
         | IrInstr::StrLen { src, .. }
@@ -563,6 +569,8 @@ fn is_pure(ins: &IrInstr) -> bool {
         | IrInstr::IntToFloat { .. }
         | IrInstr::FloatToInt { .. }
         | IrInstr::FloatToFloat { .. }
+        | IrInstr::FloatToBits32 { .. }
+        | IrInstr::Bits32ToFloat { .. }
         | IrInstr::Load { .. }
         | IrInstr::LoadOff { .. }
         | IrInstr::LoadSized { .. }
@@ -1401,6 +1409,8 @@ pub fn map_def(ins: &mut IrInstr, f: &dyn Fn(Temp) -> Temp) {
         | IrInstr::IntToFloat { dest, .. }
         | IrInstr::FloatToInt { dest, .. }
         | IrInstr::FloatToFloat { dest, .. }
+        | IrInstr::FloatToBits32 { dest, .. }
+        | IrInstr::Bits32ToFloat { dest, .. }
         | IrInstr::StrConst { dest, .. }
         | IrInstr::Copy { dest, .. }
         | IrInstr::Bin { dest, .. }
@@ -2428,6 +2438,8 @@ fn copy_back_elim(f: &mut IrFn) {
             | IrInstr::IntToFloat { dest, .. }
             | IrInstr::FloatToInt { dest, .. }
             | IrInstr::FloatToFloat { dest, .. }
+            | IrInstr::FloatToBits32 { dest, .. }
+            | IrInstr::Bits32ToFloat { dest, .. }
             | IrInstr::VecLen { dest, .. }
             | IrInstr::VecData { dest, .. }
             | IrInstr::SliceLen { dest, .. }
@@ -2509,6 +2521,8 @@ fn set_dest(ins: &mut IrInstr, v: Temp) {
         | IrInstr::IntToFloat { dest, .. }
         | IrInstr::FloatToInt { dest, .. }
         | IrInstr::FloatToFloat { dest, .. }
+        | IrInstr::FloatToBits32 { dest, .. }
+        | IrInstr::Bits32ToFloat { dest, .. }
         | IrInstr::VecLen { dest, .. }
         | IrInstr::VecData { dest, .. }
         | IrInstr::SliceLen { dest, .. }
@@ -2921,7 +2935,9 @@ fn cond_pure(ins: &IrInstr) -> bool {
         | IrInstr::EnumPayload { .. }
         | IrInstr::IntToFloat { .. }
         | IrInstr::FloatToInt { .. }
-        | IrInstr::FloatToFloat { .. } => true,
+        | IrInstr::FloatToFloat { .. }
+        | IrInstr::FloatToBits32 { .. }
+        | IrInstr::Bits32ToFloat { .. } => true,
         IrInstr::Bin { op, .. } => !matches!(
             op,
             IrBinOp::Div

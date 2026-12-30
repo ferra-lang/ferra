@@ -145,7 +145,8 @@ enum Shape {
   `unsafe` these are compile errors naming the operation. Naming a
   raw-pointer type, storing one and copying one are safe.
 - `*p` loads/stores `size_of::<T>()` bytes (1/2/4/8 directly,
-  larger `T` by a per-slot copy). Moving a non-`Copy` value out of
+  larger `T` by a per-slot copy). An `f32` behind a raw pointer is 4
+  bytes in single precision (since 2026-12-31), as in C. Moving a non-`Copy` value out of
   `*p` is a compile error. A null or misaligned dereference is
   undefined behaviour — the compiler never emits a check.
 - `&*p` / `&mut *p` (reborrow) is allowed only inside `unsafe`,
@@ -443,11 +444,12 @@ Flow-sensitivity (v1.1): a move in one `if`/`else` branch or `match` arm does no
 - Basic optimisation (v1.0): constant folding of integer literals in
   the IR (`1 + 2 * 3` folds to `7`); division/modulo by zero is never
   folded, so it still panics at runtime.
-- `const`: `const MAX: i32 = 100;`
+- `const`: `const MAX: i32 = 100;`, `const HALF: f64 = 0.5;` (float
+  constants and `+ - * /` and unary `-` on them: 2026-12-31).
 - Error handling: `Result<T, E>` + the `?` operator (propagate the error), `panic("...")` for unrecoverable errors.
   - `?` on `Option<T>` requires the enclosing function to return `Option<_>`; `?` on `Result<T, E>` requires it to return `Result<_, E>` with the **same** error type `E`. Using `?` in a function returning `()` (including `main`) is a located compile error. `Option`/`Result` values are **Move**, not Copy.
   - `?` moves its operand (a use after `o?` is a borrow-check error).
-  - `Option`/`Result` are represented as a heap box `[tag:8][payload:8]`; `None` = tag 0, `Some` = tag 1, `Ok` = tag 0, `Err` = tag 1. Supported payload types: `i32`, `bool`, `f64`/`f32` (v1.1), `String`, `Box<i32|bool>`, `Vec<i32|bool|String|f64>`, `&[i32|bool|f64]`, nested `Option`/`Result`, `&T`, `()`, user enums, and (multi-slot box `[tag][slot0][slot1]...`) tuples (v4.2) and structs (v4.7) whose elements/fields are each single-slot supported payloads — so `Result<Row, PgError>` works, including `?` propagation and heap fields. Other payloads (arrays, `Vec<Vec<_>>`, structs/tuples with multi-slot fields) are compile errors. Equality on `Option`/`Result` is not supported.
+  - `Option`/`Result` are represented as a heap box `[tag:8][payload:8]`; `None` = tag 0, `Some` = tag 1, `Ok` = tag 0, `Err` = tag 1. Supported payload types: `i32`, `bool`, `f64`/`f32` (v1.1), `String`, `Box<i32|bool>`, `Vec<i32|bool|String|f64>`, `&[i32|bool|f64]`, nested `Option`/`Result`, `&T`, `()`, user enums, `std::net` sockets (also in user enums, 2026-12-31), and (multi-slot box `[tag][slot0][slot1]...`) tuples (v4.2) and structs (v4.7) whose elements/fields are each single-slot supported payloads — so `Result<Row, PgError>` works, including `?` propagation and heap fields. Other payloads (arrays, `Vec<Vec<_>>`, structs/tuples with multi-slot fields) are compile errors. Equality on `Option`/`Result` is not supported.
 
 ```rust
 fn read_num(s: &str) -> Result<i32, String> {

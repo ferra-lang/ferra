@@ -795,8 +795,8 @@ impl<'a> BChecker<'a> {
 
     /// The state after an `if`/`match`: `outs` holds the end of every
     /// branch and whether it diverged. A branch that left by `return`,
-    /// `break` or `continue` keeps its moves (as before v4.12.3) but not
-    /// its loans, unless every branch left. A variable moved before and
+    /// `break` or `continue` adds nothing, unless every branch left: what
+    /// it moved or borrowed is not seen by the code that follows. A variable moved before and
     /// assigned again in every branch is live again.
     fn join_flow(&mut self, before: &FlowState, outs: Vec<(FlowState, bool)>) {
         let all_left = outs.iter().all(|(_, d)| *d);
@@ -808,12 +808,9 @@ impl<'a> BChecker<'a> {
                 .map(|id| (*id, (false, 0, Vec::new())))
                 .collect(),
         };
-        for (mut st, left) in outs {
+        for (st, left) in outs {
             if left && !all_left {
-                st.loans.clear();
-                for v in st.vars.values_mut() {
-                    v.2.clear();
-                }
+                continue;
             }
             self.unite_flow(&mut joined, &st);
         }

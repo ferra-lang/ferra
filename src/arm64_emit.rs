@@ -996,6 +996,20 @@ impl Arm64Emitter {
                 self.enc.fmov_fp_to_gpr(X0, X0, true, true);
                 self.store_slot(X0, *dest)?;
             }
+            IrInstr::FloatToBits32 { dest, src } => {
+                self.load_slot(X0, *src)?;
+                self.enc.fmov_gpr_to_fp(X0, X0, true, true);
+                self.enc.fcvt(X0, X0, true, false);
+                self.enc.fmov_fp_to_gpr(X0, X0, false, false);
+                self.store_slot(X0, *dest)?;
+            }
+            IrInstr::Bits32ToFloat { dest, src } => {
+                self.load_slot(X0, *src)?;
+                self.enc.fmov_gpr_to_fp(X0, X0, false, false);
+                self.enc.fcvt(X0, X0, false, true);
+                self.enc.fmov_fp_to_gpr(X0, X0, true, true);
+                self.store_slot(X0, *dest)?;
+            }
             IrInstr::StrConst { dest, label } => {
                 self.lea_data(X0, label)?;
                 self.store_slot(X0, *dest)?;

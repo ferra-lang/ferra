@@ -362,6 +362,8 @@ impl Gvn {
             IrInstr::IntToFloat { src, .. } => Key::Conv(0, self.get(*src)),
             IrInstr::FloatToInt { src, .. } => Key::Conv(1, self.get(*src)),
             IrInstr::FloatToFloat { src, .. } => Key::Conv(2, self.get(*src)),
+            IrInstr::FloatToBits32 { src, .. } => Key::Conv(3, self.get(*src)),
+            IrInstr::Bits32ToFloat { src, .. } => Key::Conv(4, self.get(*src)),
             IrInstr::AddrOf { src, .. } => Key::AddrOf(*src),
             IrInstr::Load { addr, .. } => {
                 let a = self.get(*addr);

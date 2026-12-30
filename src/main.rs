@@ -283,6 +283,12 @@ fn check_program(prog: &ast::Program, label: &str) -> Result<ast::Program, Strin
     check_program_opts(prog, label, false)
 }
 
+/// The file an error belongs to, or the label of the whole program.
+fn in_file(file: &Option<std::path::PathBuf>, label: &str) -> String {
+    file.as_ref()
+        .map_or_else(|| label.to_string(), |f| f.display().to_string())
+}
+
 /// v3.1.0: like `check_program`, with freestanding mode enabled
 /// (`--target freestanding-x86_64` or `freestanding = true`).
 fn check_program_opts(
@@ -296,6 +302,7 @@ fn check_program_opts(
         format!("error: {} at {}:{}:{}", e.message, label, e.line, e.col)
     })?;
     let info = typecheck::check_with_info_opts(&prog, freestanding).map_err(|e| {
+        let label = in_file(&e.file, label);
         format!("error: {} at {}:{}:{}", e.message, label, e.line, e.col)
     })?;
     // v4.0: the `-> impl Trait` concrete types (§8.5.1) travel to
@@ -310,6 +317,7 @@ fn check_program_opts(
     // lowering the same way (`Program::closures`).
     prog.closures = info.check_info.closures.clone();
     borrowck::check(&prog, &info).map_err(|e| {
+        let label = in_file(&e.file, label);
         format!("error: {} at {}:{}:{}", e.message, label, e.line, e.col)
     })?;
     Ok(prog)
@@ -6105,6 +6113,42 @@ mod tests {
             "fn take(s: String) {}\nfn main() { let args = std::env::args(); let s = String::from(\"hi\"); if args.len() > 1 { take(s); } println!(\"{}\", s); }",
             "use of moved value `s`",
         );
+    }
+
+    #[test]
+    fn e2e_move_on_one_path() {
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/move_on_one_path.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "ok 3 2\n800000\n");
+        // Moved and then repeated: still an error.
+        check_fails_with(
+            "fn take(s: String) {}\nfn main() { let s = String::from(\"hi\"); for i in 0..3 { if i > 5 { break; } take(s); } }",
+            "use of moved value `s`",
+        );
+    }
+
+    #[test]
+    fn e2e_drop_temporaries() {
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/drop_temporaries.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "200\n1600\n29820\n");
+    }
+
+    #[test]
+    fn e2e_avx_float32() {
+        for emit_asm in [false, true] {
+            let mut flags = Flags::default();
+            flags.emit_asm = emit_asm;
+            let (stdout, stderr, code) =
+                build_and_run_fixture_flags("tests/avx_float32.fer", flags);
+            assert_eq!(code, 0, "emit_asm={emit_asm} stderr: {stderr}");
+            assert_eq!(
+                stdout, "1.5 -2.25\n9 18 27 36 45 54 63 72\n3 4\n",
+                "emit_asm={emit_asm}"
+            );
+        }
     }
 
     #[test]

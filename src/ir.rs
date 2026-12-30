@@ -623,6 +623,12 @@ pub enum IrInstr {
     /// v1.1 (floats): dest = src rounded to f32 and widened back
     /// to f64 (`cvtsd2ss` + `cvtss2sd`) — the `as f32` cast.
     FloatToFloat { dest: Temp, src: Temp },
+    /// dest = the 32-bit single-precision pattern of `src`
+    /// (`cvtsd2ss`), for a store through a 4-byte `*mut f32`.
+    FloatToBits32 { dest: Temp, src: Temp },
+    /// dest = the f64 value of the single-precision pattern in the
+    /// low 32 bits of `src` (`cvtss2sd`), after such a load.
+    Bits32ToFloat { dest: Temp, src: Temp },
     /// dest = address of the string data for `label` (see `StrLit`).
     StrConst { dest: Temp, label: String },
     Copy { dest: Temp, src: Temp },
@@ -884,6 +890,12 @@ impl fmt::Display for IrInstr {
             }
             IrInstr::FloatToFloat { dest, src } => {
                 write!(f, "t{dest} = t{src} as f32")
+            }
+            IrInstr::FloatToBits32 { dest, src } => {
+                write!(f, "t{dest} = f32_bits t{src}")
+            }
+            IrInstr::Bits32ToFloat { dest, src } => {
+                write!(f, "t{dest} = f32_from_bits t{src}")
             }
             IrInstr::StrConst { dest, label } => write!(f, "t{dest} = addr {label}"),
             IrInstr::Copy { dest, src } => write!(f, "t{dest} = t{src}"),
@@ -1257,6 +1269,7 @@ struct FnSig {
 #[derive(Debug, Clone)]
 enum ConstVal {
     Int(i64),
+    Float(f64),
     Bool(bool),
     Str(String), // label of the interned literal
 }
@@ -1734,6 +1747,10 @@ fn check_enum_payload(ty: &IrTy, enum_name: &str) -> Result<(), String> {
         // environment drop function.
         | IrTy::Fn(_, _)
         | IrTy::Dyn(_)
+        // A socket handle is one box pointer, closed on drop.
+        | IrTy::TcpListener
+        | IrTy::TcpStream
+        | IrTy::UdpSocket
         | IrTy::Unit => Ok(()),
         // `std::net` (docs/design/NET.md §1.6): `recv_from` returns
         // `Result<(Vec<u8>, String), String>`, so a tuple may
@@ -3339,8 +3356,76 @@ impl FnLower {
         }
     }
 
+    /// Of the `moved` variables, those that a path without the move can
+    /// bring to a scope end where no drop code was emitted.
+    fn owned_on_some_path(
+        &self,
+        events: &[(usize, usize, DropEvent)],
+        moved: &HashSet<usize>,
+    ) -> HashSet<usize> {
+        let mut found = HashSet::new();
+        let events: Vec<_> = events
+            .iter()
+            .filter(|(_, id, _)| moved.contains(id))
+            .collect();
+        if !events.iter().any(|e| matches!(e.2, DropEvent::MaybeDrop(..))) {
+            return found;
+        }
+        // Which variables may own their value, per label; walk the body
+        // until the labels stop changing (loops need a second round).
+        let mut at_label: HashMap<LabelId, HashSet<usize>> = HashMap::new();
+        loop {
+            let mut changed = false;
+            let mut live: HashSet<usize> = HashSet::new();
+            let mut next = events.iter().peekable();
+            for at in 0..=self.instrs.len() {
+                while let Some((_, id, ev)) = next.next_if(|e| e.0 == at) {
+                    match ev {
+                        DropEvent::Declare(true) | DropEvent::Assigned => {
+                            live.insert(*id);
+                        }
+                        DropEvent::Declare(false) | DropEvent::Moved => {
+                            live.remove(id);
+                        }
+                        DropEvent::MaybeDrop(..) if live.contains(id) => {
+                            found.insert(*id);
+                        }
+                        _ => {}
+                    }
+                }
+                let mut leave = |label: &LabelId, live: &HashSet<usize>| {
+                    let seen = at_label.entry(*label).or_default();
+                    for id in live {
+                        changed |= seen.insert(*id);
+                    }
+                };
+                match self.instrs.get(at) {
+                    Some(IrInstr::Jump { label }) => {
+                        leave(label, &live);
+                        live.clear();
+                    }
+                    Some(
+                        IrInstr::JumpIf { label, .. }
+                        | IrInstr::JumpIfNot { label, .. },
+                    ) => leave(label, &live),
+                    Some(IrInstr::Return { .. }) => live.clear(),
+                    Some(IrInstr::Label(label)) => {
+                        if let Some(seen) = at_label.get(label) {
+                            live.extend(seen);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !changed {
+                return found;
+            }
+        }
+    }
+
     /// v4.12.3: run once a function body is lowered. Every variable
-    /// that was both moved and assigned again gets a flag temp: 1 while
+    /// that was both moved and assigned again, or moved on some paths
+    /// only (`owned_on_some_path`), gets a flag temp: 1 while
     /// it owns a value, 0 after a move, tested before each drop. All
     /// other variables keep the code already emitted.
     fn resolve_drop_flags(&mut self) {
@@ -3358,7 +3443,12 @@ impl FnLower {
                 _ => {}
             }
         }
-        if moved.is_disjoint(&assigned) {
+        // Moved in one branch only: the paths that skipped the move still
+        // own the value at the end of the scope.
+        let mut flagged: HashSet<usize> =
+            moved.intersection(&assigned).copied().collect();
+        flagged.extend(self.owned_on_some_path(&events, &moved));
+        if flagged.is_empty() {
             return;
         }
         let old = std::mem::take(&mut self.instrs);
@@ -3366,7 +3456,7 @@ impl FnLower {
         let mut skip: LabelId = 0;
         let mut events = events
             .into_iter()
-            .filter(|(_, id, _)| moved.contains(id) && assigned.contains(id))
+            .filter(|(_, id, _)| flagged.contains(id))
             .peekable();
         let total = old.len();
         let mut old = old.into_iter();
@@ -3864,6 +3954,9 @@ impl FnLower {
     ) -> Result<ConstVal, String> {
         match e {
             Expr::Int(s) => Ok(ConstVal::Int(parse_int_literal(s)?)),
+            Expr::Float(s) => Ok(ConstVal::Float(f64::from_bits(
+                parse_float_literal(s)? as u64,
+            ))),
             Expr::Bool(b) => Ok(ConstVal::Bool(*b)),
             Expr::Str(s) => Ok(ConstVal::Str(self.intern_str(s))),
             Expr::Char(c) => Ok(ConstVal::Int(*c as i64)),
@@ -3877,6 +3970,7 @@ impl FnLower {
                 let v = self.const_eval(expr, consts)?;
                 match (op, v) {
                     (UnOp::Neg, ConstVal::Int(n)) => Ok(ConstVal::Int(n.wrapping_neg())),
+                    (UnOp::Neg, ConstVal::Float(x)) => Ok(ConstVal::Float(-x)),
                     (UnOp::Not, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
                     (UnOp::Not, ConstVal::Int(n)) => Ok(ConstVal::Int(!n)),
                     _ => err("const initializer uses an unsupported unary operator"),
@@ -3911,6 +4005,13 @@ impl FnLower {
                         };
                         Ok(ConstVal::Int(v))
                     }
+                    (ConstVal::Float(a), ConstVal::Float(b)) => match op {
+                        BinOp::Add => Ok(ConstVal::Float(a + b)),
+                        BinOp::Sub => Ok(ConstVal::Float(a - b)),
+                        BinOp::Mul => Ok(ConstVal::Float(a * b)),
+                        BinOp::Div => Ok(ConstVal::Float(a / b)),
+                        _ => err("const initializer uses an unsupported operator"),
+                    },
                     _ => err("const initializer uses an unsupported operator"),
                 }
             }
@@ -6190,6 +6291,13 @@ impl FnLower {
                             self.emit(IrInstr::Const { dest: t, val: n });
                             return Ok((t, IrTy::Int));
                         }
+                        ConstVal::Float(x) => {
+                            self.emit(IrInstr::FloatConst {
+                                dest: t,
+                                bits: x.to_bits() as _,
+                            });
+                            return Ok((t, IrTy::Float));
+                        }
                         ConstVal::Bool(b) => {
                             self.emit(IrInstr::Const {
                                 dest: t,
@@ -7263,6 +7371,15 @@ impl FnLower {
                         size: size as u8,
                         signed,
                     });
+                    if *inner == IrTy::Float {
+                        // A packed `f32`; values are f64 in a slot.
+                        let wide = self.fresh_temp();
+                        self.emit(IrInstr::Bits32ToFloat {
+                            dest: wide,
+                            src: dest,
+                        });
+                        return Ok((wide, inner.clone()));
+                    }
                 }
                 Ok((dest, inner.clone()))
             }
@@ -7298,6 +7415,12 @@ impl FnLower {
                 if size == 8 {
                     self.emit(IrInstr::Store { addr, src });
                 } else {
+                    let mut src = src;
+                    if *inner == IrTy::Float {
+                        let bits = self.fresh_temp();
+                        self.emit(IrInstr::FloatToBits32 { dest: bits, src });
+                        src = bits;
+                    }
                     self.emit(IrInstr::StoreSized {
                         addr,
                         src,
@@ -19636,6 +19759,48 @@ fn main() {
         assert!(ir.fns[0]
             .instrs
             .contains(&IrInstr::Const { dest: 0, val: 100 }));
+    }
+
+    #[test]
+    fn value_moved_on_one_path_is_freed_on_the_other() {
+        let drops = |src: &str| {
+            let ir = lower_src(src).unwrap();
+            let main = ir.fns.iter().find(|f| f.name == "main").unwrap();
+            main.instrs
+                .iter()
+                .filter(|i| matches!(i, IrInstr::Drop { .. }))
+                .count()
+        };
+        // Kept when `c` is false: one guarded drop at the scope end.
+        assert_eq!(
+            drops(
+                "fn take(s: String) {} fn main() { let c = std::env::args().len() > 1; \
+                 let s = String::from(\"a\"); if c { take(s); } }"
+            ),
+            1 + drops("fn main() { let c = std::env::args().len() > 1; }")
+        );
+        // Moved on every path: none.
+        assert_eq!(
+            drops(
+                "fn take(s: String) {} fn main() { let c = std::env::args().len() > 1; \
+                 let s = String::from(\"a\"); if c { take(s); } else { take(s); } }"
+            ),
+            drops("fn main() { let c = std::env::args().len() > 1; }")
+        );
+    }
+
+    #[test]
+    fn float_consts_lower_to_literals() {
+        let ir = lower_src(
+            "const HALF: f64 = 0.5; const LOW: f64 = -HALF * 3.0; \
+             fn main() { println!(\"{}\", LOW); }",
+        )
+        .unwrap();
+        assert!(ir.fns[0].instrs.iter().any(|i| matches!(
+            i,
+            IrInstr::FloatConst { bits, .. }
+                if f64::from_bits(*bits as u64) == -1.5
+        )));
     }
 
     #[test]
