@@ -512,9 +512,9 @@ arguments could change a variable the call had already borrowed.
 both compilers. See `docs/design/V4.12.md` §7; fixture
 `tests/ref_reassigned.fer`.
 
-## 19. (High) Two ways to change a value while a reference to it lives (2026-12-30) — OPEN
+## 19. (High) Two ways to change a value while a reference to it lives (2026-12-30) — FIXED (v4.12.3)
 
-Both compilers accept these; Rust rejects them.
+Both compilers accepted these; Rust rejects them.
 
 ```ferra
 fn put(v: &mut Vec<&i64>, x: &i64) { v.push(x); }
@@ -524,6 +524,32 @@ fn id<T>(x: T) -> T { return x; }
 let r = id(&x); x = 6;           // r still points at x
 ```
 
-The checker ties a result to its arguments only when the return type
-shows a reference, and never ties one argument to another. A fix needs
-the borrow relation between parameters in function signatures.
+The checker tied a result to its arguments only when the return type
+showed a reference, and never tied one argument to another.
+
+**Fixed in v4.12.3** (both compilers), `docs/design/V4.12.md` §13.
+
+## 20. (High) A moved and re-assigned variable is freed twice (2026-12-30) — FIXED (v4.12.3)
+
+Accepted, then crashed or printed wrong data:
+
+```ferra
+while again {
+    let mut next = ints(40000, 1);
+    if more { head = next; } else { next = ints(60000, 9); }
+}
+```
+
+Lowering followed the source text, not the order the program runs in.
+Found by building the Ferra compiler with itself while fixing #19.
+**Fixed in v4.12.3** (both compilers) with a run-time flag for such
+variables, `docs/design/V4.12.md` §13; fixture
+`tests/move_then_reassign.fer`.
+
+## 21. (High) `try_clone` crashes now and then on Linux (2026-12-30) — FIXED (v4.12.3)
+
+`tests/net_try_clone.fer` died with SIGSEGV in about 1% of runs, built
+by either compiler, 4.12.2 included. The runtime kept the socket in a
+register the allocator may overwrite. **Fixed in v4.12.3** (both
+compilers), `docs/design/V4.12.md` §13; fixture
+`tests/net_clone_many.fer`.

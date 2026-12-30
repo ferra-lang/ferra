@@ -501,7 +501,7 @@ fn main() -> i32 {
         ok_help = 0;
     }
     if report(ok_help == 1, "cli-help-text") { pass += 1; } else { fail += 1; }
-    if report(driver_version() == "ferra 4.12.2", "cli-version-text") { pass += 1; } else { fail += 1; }
+    if report(driver_version() == "ferra 4.12.3", "cli-version-text") { pass += 1; } else { fail += 1; }
 
     // --- default output (pure function) ---
     let mut ok_out = 1;

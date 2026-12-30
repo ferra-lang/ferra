@@ -6760,7 +6760,7 @@ pub fn runtime_net_shutdown(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, 
 // `emit_net_clone` in `src/elf.rs`.
 pub fn runtime_net_clone(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>) {
     x86_sym_add(&mut *sn, &mut *so, &*code, "ferra_net_try_clone");
-    x86_rr(&mut *code, 137, -1, X86_RDI, X86_R10);
+    x86_push_reg(&mut *code, X86_RDI); // the allocator clobbers %r10
     x86_mem_base(&mut *code, 139, -1, X86_RDI, X86_RDI, 0);
     x86_mov_imm32_reg(&mut *code, X86_RAX, 32);
     x86_syscall_target(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, feros);
@@ -6768,6 +6768,7 @@ pub fn runtime_net_clone(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk:
     x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JS, "nc_clone_err");
     x86_rr(&mut *code, 137, -1, X86_RAX, X86_RDI);
     x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_net_box_new");
+    x86_pop_reg(&mut *code, X86_R10);
     x86_mem_base(&mut *code, 139, -1, X86_RCX, X86_R10, 8);
     x86_mem_base(&mut *code, 137, -1, X86_RCX, X86_RAX, 8);
     x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);
@@ -6776,6 +6777,7 @@ pub fn runtime_net_clone(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk:
     x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_enum_new");
     x86_ret(&mut *code);
     x86_local_add(&mut *ln, &mut *lo, &*code, "nc_clone_err");
+    x86_pop_reg(&mut *code, X86_R10);
     x86_lea_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RDI, ".Lferra_net_clone_err");
     x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_string_from");
     x86_rr(&mut *code, 137, -1, X86_RAX, X86_RSI);

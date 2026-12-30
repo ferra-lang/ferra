@@ -1,0 +1,20 @@
+trait First {
+    fn first(&self) -> &i64;
+}
+
+struct H {
+    v: Vec<i64>,
+}
+
+impl First for H {
+    fn first(&self) -> &i64 {
+        return &self.v[0];
+    }
+}
+
+fn main() {
+    let mut h = H { v: vec![1i64] };
+    let r = h.first();
+    h.v.push(2);
+    println!("{}", *r);
+}

@@ -4,7 +4,7 @@
 
 **A self-hosted, memory-safe systems programming language with a native-code toolchain.**
 
-![version](https://img.shields.io/badge/version-4.12.2-orange)
+![version](https://img.shields.io/badge/version-4.12.3-orange)
 ![targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64%20%7C%20FerOS-blue)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![self-hosted](https://img.shields.io/badge/self--hosted-yes-success)

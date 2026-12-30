@@ -1,0 +1,11 @@
+// `T` is `&i64` here, so the result still borrows `x`.
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+fn main() {
+    let mut x: i64 = 5;
+    let r = id(&x);
+    x = 6;
+    println!("{}", *r);
+}

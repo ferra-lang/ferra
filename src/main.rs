@@ -4169,6 +4169,36 @@ mod tests {
         assert_eq!(out, "6\n9\n3 4\n14\n11\n2\n");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn e2e_net_clone_many() {
+        let (out, stderr, code) =
+            build_and_run_fixture("tests/net_clone_many.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(out, "cloned 40000\n");
+        let (out, stderr, code) = build_and_run_fixture_flags(
+            "tests/net_clone_many.fer",
+            Flags {
+                emit_asm: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(out, "cloned 40000\n");
+    }
+
+    #[test]
+    fn e2e_move_then_reassign() {
+        // v4.12.3: each value is freed once, by its last owner.
+        let (out, stderr, code) =
+            build_and_run_fixture("tests/move_then_reassign.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(
+            out,
+            "10 11 16\n6\n304 6 15 17 122 42\n25 37 2 13\n"
+        );
+    }
+
     #[test]
     fn e2e_reborrow_args() {
         // v4.12: implicit reborrow of `&mut` arguments, `&mut T` as

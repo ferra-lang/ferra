@@ -59,3 +59,24 @@ on Linux:
 
 Not ported: the `FERRA_NO_REGALLOC`, `FERRA_NO_PEEPHOLE` and
 `FERRA_NO_OPT` switches.
+
+## v4.12.3 (2026-12-30)
+
+Design §13 is in both compilers: kept references, loans per program
+point, drop flags, the `try_clone` fix. Measured on Linux:
+
+- `cargo test`: 588 unit tests and all integration suites pass.
+- stage2 == stage3 byte-identical, 4,298,968 bytes; gates as above.
+- All 16 driver suites pass (borrowck 69/0); `test_ir` 22 passed,
+  1 documented difference. `check_codegen_outputs.sh`: 16 matched,
+  0 mismatched. `check_driver_outputs.sh` was not run (it needs a
+  stage-1 binary that is not in the tree).
+- `tests/` and `examples/` built by both compilers: 143 programs behave
+  the same, and 6 hit the time limit under both.
+- 4.12.2 against 4.12.3 on the 475 `.fer` files of the repo: 468 same
+  verdict and message. The other 7 are the new fixtures and
+  `move_in_loop2` (new line number).
+- Card simulator, 10,000 games: 1132 ms, 4.12.2 gives 1139 (same
+  checksum; Rust compiler 1124 and 1123).
+
+On Windows, the unit tests that passed for the baseline still pass.

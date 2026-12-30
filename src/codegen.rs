@@ -8145,7 +8145,7 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     // copies the old box's flags word. A `dup` failure is
     // `Err("clone failed")`. Leaf, no frame.
     writeln!(out, "ferra_net_clone:").unwrap();
-    writeln!(out, "    mov %rdi, %r10                 # box").unwrap();
+    writeln!(out, "    push %rdi                      # box (alloc clobbers r10)").unwrap();
     writeln!(out, "    mov (%rdi), %rdi               # fd").unwrap();
     writeln!(out, "    mov $32, %rax                  # dup").unwrap();
     writeln!(out, "    syscall").unwrap();
@@ -8153,6 +8153,7 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     writeln!(out, "    js .Lnc_clone_err").unwrap();
     writeln!(out, "    mov %rax, %rdi                 # new fd").unwrap();
     writeln!(out, "    call ferra_net_box_new").unwrap();
+    writeln!(out, "    pop %r10                       # box").unwrap();
     writeln!(out, "    mov 8(%r10), %rcx              # flags").unwrap();
     writeln!(out, "    mov %rcx, 8(%rax)              # flags").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # payload").unwrap();
@@ -8160,6 +8161,7 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     writeln!(out, "    call ferra_enum_new").unwrap();
     writeln!(out, "    ret").unwrap();
     writeln!(out, ".Lnc_clone_err:").unwrap();
+    writeln!(out, "    pop %r10                       # drop the saved box").unwrap();
     writeln!(out, "    lea .Lferra_net_clone_err(%rip), %rdi").unwrap();
     writeln!(out, "    call ferra_string_from").unwrap();
     writeln!(out, "    mov %rax, %rsi                 # Err payload").unwrap();

@@ -6,22 +6,21 @@
 //
 // Use analysis: the first half of `src/borrowck.rs`, split out
 // so the checking half (`borrowck_borrowck.fer`) can be read and
-// tested without it. For one function at a time, computes the
-// last use of every variable, at statement granularity:
-// `bc_liveness_compute(p, info, fn_node)` returns a `Vec<i32>`
-// indexed by variable id (declaration order) holding the last
-// statement sequence number at which that variable was used
-// (0 = never used). A use inside an `if`/`match` branch is
-// attributed to the enclosing statement; a use inside a loop
-// body is live until the end of the loop (a use in one
-// iteration may run after a later statement in the same body,
-// on the next iteration). A borrow whose holder is never used
-// therefore ends immediately after its creation statement —
-// the non-lexical liveness the Rust checker implements.
+// tested without it. For one function at a time,
+// `bc_liveness_compute(p, info, fn_node, loops)` lists every use
+// of every variable (in walk order, at statement granularity)
+// and fills in the function's loop table. A use inside an
+// `if`/`match` branch is attributed to the enclosing statement.
+// `bc_is_live` then answers whether the value a variable holds
+// now can still be read: it scans forward from the current
+// statement, and around each enclosing loop, stopping at an
+// assignment that certainly replaces the value first. A borrow
+// whose holder is never read again therefore ends at once: the
+// non-lexical liveness the Rust checker implements.
 //
 // This file also owns the checker state shared by both passes:
 // the scalar state vector (`bc`), the variable table, the
-// scope stack, the loop-use stack, and the declare/lookup
+// scope stack, the loop table, and the declare/lookup
 // helpers. Both passes declare variables in exactly the same
 // order (parameters, then statements in AST order, `let`
 // initialisers before the new binding, `for` variables after
@@ -33,8 +32,10 @@
 // `ast_ast.fer`): plain LOCAL `Vec<i32>`s threaded as `&mut`
 // params (never struct fields, never `&mut Struct` params —
 // BUG-3/BUG-4), one `&mut *v` reborrow per forwarding call.
-//   `bc`: scalar state, 16 slots (constants below).
-//   `vars`: variable table, stride 9:
+//   `bc`: scalar state, `BC_NSLOTS` slots (constants below),
+//     then the loans of variables being replaced by the
+//     assignment in progress (stride 10, see `bc_check_assign`).
+//   `vars`: variable table, stride 10:
 //     [0] name — `strs` index of the name (Program table)
 //     [1] ty   — resolved type index (ProgramInfo arena, -1 unknown)
 //     [2] depth — scope depth at declaration (params 1, body 2, ...)
@@ -43,6 +44,7 @@
 //     [6] borrow_of start (entry index into `origins`, -1 none)
 //     [7] borrow_of length (entries)
 //     [8] capture 0/1 (v4.11 closure capture binding)
+//     [9] the loop the variable is declared in (0: the fn body)
 //   `scopes`: scope stack, stride 3: [name `strs` idx, var id,
 //     depth]. Logical length in `bc[BC_SCOPE_LEN]`; entries past
 //     it are stale. A scope pop truncates the entries whose
@@ -52,10 +54,15 @@
 //     2 Unknown. Paths live in the shared `paths` arena (see
 //     `borrowck_borrowck.fer`): one `i32` per step, 0 = Deref,
 //     1 = Index, 2 + name `strs` idx = Field(name).
-//   `loopused`: per-loop used variables, stride 2: [var id,
-//     loop level]. Logical length in `bc[BC_LOOP_LEN]`.
-//   `live`: last-use vector, indexed by var id (append-only,
-//     one entry per declared variable, in declaration order).
+//   `loopused`: loop table, stride 3: [parent loop, scope
+//     depth of the body, `BC_SEQ` just after the loop], entry 0
+//     being the function body. The checking pass stacks the
+//     states of `break`/`continue` after it (see
+//     `bc_check_loop_body` in `borrowck_borrowck.fer`).
+//   `live`: during the analysis, a log of uses, stride 4: [var
+//     id, seq, loop, replaces 0/1], with the `break`s and
+//     `continue`s of loop `l` under the id `-1 - l`. The checking
+//     pass gets it packed by variable (`bc_live_pack`).
 //
 // WORKAROUNDS (Ferra limitations found while building this
 // pass; see also `borrowck_borrowck.fer`):
@@ -99,8 +106,10 @@ pub const BC_ERR_LINE: i32 = 8;
 pub const BC_ERR_COL: i32 = 9;
 pub const BC_SCOPE_LEN: i32 = 10;
 pub const BC_DEPTH: i32 = 11;
-pub const BC_LOOP_LEN: i32 = 12;
-pub const BC_LOOP_DEPTH: i32 = 13;
+// v4.12.3: the innermost loop being walked and the number of the
+// next one (loops are numbered in walk order; 0 is the fn body).
+pub const BC_CUR_LOOP: i32 = 12;
+pub const BC_NEXT_LOOP: i32 = 13;
 pub const BC_LOAN_LEN: i32 = 14;
 // v4.11: declaration ordinal within the current function-like
 // unit (a closure body restarts it at 0 under its own
@@ -111,14 +120,24 @@ pub const BC_ORDINAL: i32 = 15;
 // `bc_kill_dead_loans`).
 pub const BC_NEXT_LOAN: i32 = 16;
 pub const BC_LOAN_FLOOR: i32 = 17;
-pub const BC_NSLOTS: i32 = 18;
+// v4.12.3: 1 when the walk is past a `return`, `break` or
+// `continue`, and where the open loops' exits start in `loopused`
+// (0: not inside a loop of this fn or closure).
+pub const BC_DIVERGED: i32 = 18;
+pub const BC_EXITS: i32 = 19;
+// v4.12.3: 1 when the program uses `MutexGuard` at all.
+pub const BC_GUARDS: i32 = 20;
+// v4.12.3: index of the function being checked, -1 when unknown
+// (the analysis walk) or inside a closure.
+pub const BC_FN: i32 = 21;
+pub const BC_NSLOTS: i32 = 22;
 
 // Modes: 0 = Analyze (use analysis, never errors), 1 = Check.
 pub const BC_ANALYZE: i32 = 0;
 pub const BC_CHECK: i32 = 1;
 
 // Variable table stride and slots.
-pub const BC_VAR_STRIDE: i32 = 9;
+pub const BC_VAR_STRIDE: i32 = 10;
 pub const BC_VAR_NAME: i32 = 0;
 pub const BC_VAR_TY: i32 = 1;
 pub const BC_VAR_DEPTH: i32 = 2;
@@ -128,6 +147,7 @@ pub const BC_VAR_NO_MOVE: i32 = 5;
 pub const BC_VAR_BSTART: i32 = 6;
 pub const BC_VAR_BLEN: i32 = 7;
 pub const BC_VAR_CAPTURE: i32 = 8;
+pub const BC_VAR_IN_LOOP: i32 = 9;
 
 // Scope entry stride.
 pub const BC_SCOPE_STRIDE: i32 = 3;
@@ -138,8 +158,15 @@ pub const BC_ORG_LOCAL: i32 = 0;
 pub const BC_ORG_TEMP: i32 = 1;
 pub const BC_ORG_UNKNOWN: i32 = 2;
 
-// Loop-use entry stride.
-pub const BC_LOOP_STRIDE: i32 = 2;
+// Loop table stride and slots.
+pub const BC_LOOP_STRIDE: i32 = 3;
+pub const BC_LOOP_PARENT: i32 = 0;
+pub const BC_LOOP_DEPTH: i32 = 1;
+pub const BC_LOOP_END: i32 = 2;
+
+// Use log stride (analysis pass) and packed stride.
+pub const BC_USE_STRIDE: i32 = 4;
+pub const BC_PACKED_STRIDE: i32 = 3;
 
 // Path step codes (shared with `borrowck_borrowck.fer`).
 pub const BC_STEP_DEREF: i32 = 0;
@@ -160,11 +187,15 @@ pub fn bc_state_new() -> Vec<i32> {
     bc.push(0);
     bc.push(0);
     bc.push(0);
+    bc.push(1);
     bc.push(0);
     bc.push(0);
     bc.push(0);
     bc.push(0);
     bc.push(0);
+    bc.push(0);
+    bc.push(0);
+    bc.push(-1);
     return bc;
 }
 
@@ -396,15 +427,32 @@ pub fn bc_declare_unbound(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fn
         origins.push(0);
         blen = 1;
     }
-    vars.push(name_ss);
-    vars.push(ty);
-    vars.push(depth);
-    vars.push(0);
-    vars.push(0);
-    vars.push(0);
-    vars.push(bstart);
-    vars.push(blen);
-    vars.push(0);
+    let at = id * BC_VAR_STRIDE;
+    if at < vars.len() {
+        // A loop body is walked again (v4.12.3): the same
+        // declaration, starting afresh.
+        vars[at + BC_VAR_NAME] = name_ss;
+        vars[at + BC_VAR_TY] = ty;
+        vars[at + BC_VAR_DEPTH] = depth;
+        vars[at + BC_VAR_MOVED] = 0;
+        vars[at + BC_VAR_MOVED_LINE] = 0;
+        vars[at + BC_VAR_NO_MOVE] = 0;
+        vars[at + BC_VAR_BSTART] = bstart;
+        vars[at + BC_VAR_BLEN] = blen;
+        vars[at + BC_VAR_CAPTURE] = 0;
+        vars[at + BC_VAR_IN_LOOP] = bc[BC_CUR_LOOP];
+    } else {
+        vars.push(name_ss);
+        vars.push(ty);
+        vars.push(depth);
+        vars.push(0);
+        vars.push(0);
+        vars.push(0);
+        vars.push(bstart);
+        vars.push(blen);
+        vars.push(0);
+        vars.push(bc[BC_CUR_LOOP]);
+    }
     return id;
 }
 
@@ -446,117 +494,215 @@ pub fn bc_var_name(p: &Program, vars: &Vec<i32>, id: i32) -> String {
     return format!("{}", p.strs[nss]);
 }
 
-// ---------- liveness recording ----------
-
-// Record a use of a variable (Analyze pass only). The use
-// counts towards the enclosing loops too, so a use inside a
-// loop body keeps the variable live until the end of the loop.
+// Record a use of variable `id` at the current statement
+// (analysis pass only).
 pub fn bc_record_use(bc: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, id: i32) {
-    if bc[BC_MODE] != BC_ANALYZE {
+    if bc[BC_MODE] != BC_ANALYZE || id < 0 {
         return;
     }
-    if id < 0 || id >= live.len() {
-        return;
+    live.push(id);
+    live.push(bc[BC_SEQ]);
+    live.push(bc[BC_CUR_LOOP]);
+    live.push(0);
+}
+
+// Record that the current statement assigns `id` as a whole: what
+// it held before is not read past this point.
+fn bc_record_replace(bc: &Vec<i32>, live: &mut Vec<i32>, id: i32) {
+    live.push(id);
+    live.push(bc[BC_SEQ]);
+    live.push(bc[BC_CUR_LOOP]);
+    live.push(1);
+}
+
+// Record a `break` or `continue` of the innermost loop.
+fn bc_record_jump(bc: &Vec<i32>, live: &mut Vec<i32>) {
+    live.push(0 - 1 - bc[BC_CUR_LOOP]);
+    live.push(bc[BC_SEQ]);
+    live.push(bc[BC_CUR_LOOP]);
+    live.push(0);
+}
+
+// Enter a loop (or a closure body, which may also run any number
+// of times). Returns the loop to give back to `bc_exit_loop`.
+pub fn bc_enter_loop(bc: &mut Vec<i32>, loopused: &mut Vec<i32>) -> i32 {
+    let outer = bc[BC_CUR_LOOP] + 0;
+    let l = bc[BC_NEXT_LOOP] + 0;
+    bc[BC_NEXT_LOOP] = l + 1;
+    if bc[BC_MODE] == BC_ANALYZE {
+        loopused.push(outer);
+        loopused.push(0);
+        loopused.push(0);
     }
-    if bc[BC_SEQ] > live[id] {
-        live[id] = bc[BC_SEQ] + 0;
+    bc[BC_CUR_LOOP] = l;
+    return outer;
+}
+
+// Leave the current loop. The statement number moves on, so what
+// comes after the loop in the same statement is after its uses.
+pub fn bc_exit_loop(bc: &mut Vec<i32>, loopused: &mut Vec<i32>, outer: i32) {
+    bc[BC_SEQ] = bc[BC_SEQ] + 1;
+    if bc[BC_MODE] == BC_ANALYZE {
+        loopused[bc[BC_CUR_LOOP] * BC_LOOP_STRIDE + BC_LOOP_END] = bc[BC_SEQ];
     }
-    if bc[BC_LOOP_DEPTH] > 0 {
-        let lvl = bc[BC_LOOP_DEPTH];
-        let mut found = false;
-        let mut i = 0;
-        while i < bc[BC_LOOP_LEN] {
-            if loopused[i * BC_LOOP_STRIDE + 0] == id && loopused[i * BC_LOOP_STRIDE + 1] == lvl {
-                found = true;
+    bc[BC_CUR_LOOP] = outer;
+}
+
+// Whether loop `inner` is `outer` or inside it. A loop always has
+// a higher number than its parent.
+fn bc_loop_within(loops: &Vec<i32>, inner: i32, outer: i32) -> bool {
+    let mut l = inner;
+    while l > outer {
+        l = loops[l * BC_LOOP_STRIDE + BC_LOOP_PARENT];
+    }
+    return l == outer;
+}
+
+// The first thing that happens to the value `id` holds within
+// loop `l` from statement `from` on: 1 it is read, 0 it is
+// certainly replaced, -1 neither.
+fn bc_scan_uses(live: &Vec<i32>, loops: &Vec<i32>, id: i32, l: i32, from: i32) -> i32 {
+    let nvars = live[0];
+    let mut i = live[1 + id];
+    let stop = live[2 + id];
+    while i < stop {
+        let seq = live[i];
+        if seq >= from {
+            if live[i + 2] == 0 {
+                if bc_loop_within(loops, live[i + 1], l) {
+                    return 1;
+                }
+            } else if live[i + 1] == l {
+                let mut jumped = false;
+                let mut j = live[1 + nvars + l];
+                let jstop = live[2 + nvars + l];
+                while j < jstop {
+                    if live[j] >= from && live[j] <= seq {
+                        jumped = true;
+                    }
+                    j += BC_PACKED_STRIDE;
+                }
+                if !jumped {
+                    return 0;
+                }
             }
-            i += 1;
         }
-        if !found {
-            let pos = bc[BC_LOOP_LEN];
-            let entries = loopused.len() / BC_LOOP_STRIDE;
-            if entries == pos {
-                loopused.push(id);
-                loopused.push(lvl);
-            } else {
-                loopused[pos * BC_LOOP_STRIDE + 0] = id;
-                loopused[pos * BC_LOOP_STRIDE + 1] = lvl;
-            }
-            bc[BC_LOOP_LEN] = pos + 1;
-        }
+        i += BC_PACKED_STRIDE;
     }
+    return -1;
 }
 
-pub fn bc_enter_loop(bc: &mut Vec<i32>) {
-    bc[BC_LOOP_DEPTH] = bc[BC_LOOP_DEPTH] + 1;
-}
-
-// Pop the innermost loop level (truncate its used entries).
-pub fn bc_exit_loop(bc: &mut Vec<i32>, loopused: &mut Vec<i32>) {
-    let lvl = bc[BC_LOOP_DEPTH];
-    let mut len = bc[BC_LOOP_LEN];
-    while len > 0 {
-        if loopused[(len - 1) * BC_LOOP_STRIDE + 1] == lvl {
-            len -= 1;
-        } else {
-            break;
-        }
+// Whether the value variable `id` holds now may be read at
+// statement `at` or later, given the loops the walk is inside.
+pub fn bc_is_live(bc: &Vec<i32>, vars: &Vec<i32>, live: &Vec<i32>, loops: &Vec<i32>, id: i32, at: i32) -> bool {
+    if id < 0 || id >= live[0] || live[1 + id] == live[2 + id] {
+        return false;
     }
-    bc[BC_LOOP_LEN] = len;
-    bc[BC_LOOP_DEPTH] = lvl - 1;
+    let home = vars[id * BC_VAR_STRIDE + BC_VAR_IN_LOOP];
+    let mut from = at;
+    let mut l = bc[BC_CUR_LOOP];
+    loop {
+        let r = bc_scan_uses(live, loops, id, l, from);
+        if r >= 0 {
+            return r == 1;
+        }
+        if l == home || l == 0 {
+            return false;
+        }
+        // Around the loop again, then on after it.
+        if bc_scan_uses(live, loops, id, l, 0) == 1 {
+            return true;
+        }
+        from = loops[l * BC_LOOP_STRIDE + BC_LOOP_END];
+        l = loops[l * BC_LOOP_STRIDE + BC_LOOP_PARENT];
+    }
+    return false;
 }
 
-// Analyze-mode loop exit: a use inside a loop body may run
-// again on the next iteration, after a later statement in the
-// same body — keep every variable used in the body live until
-// the end of the loop (bump its last use to the current
-// statement), and propagate the set to the enclosing loop.
-fn bc_live_exit_loop(bc: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>) {
-    let lvl = bc[BC_LOOP_DEPTH];
-    let seq = bc[BC_SEQ];
-    let mut used: Vec<i32> = Vec::new();
+// Whether any type of the program is a `MutexGuard`.
+pub fn bc_uses_guards(info: &ProgramInfo) -> bool {
+    let n = info.tys.len() / TY_STRIDE;
+    let mut t = 0;
+    while t < n {
+        if tc_info_ty_kind(info, t) == TY_NAMED && tc_info_ty_named_name(info, t) == "MutexGuard" {
+            return true;
+        }
+        t += 1;
+    }
+    return false;
+}
+
+// Whether a value of type `t` holds a lock guard anywhere. The
+// guard unlocks when the value is dropped, so the value is in
+// use, and the mutex borrowed, until then.
+pub fn bc_holds_guard(info: &ProgramInfo, bc: &Vec<i32>, t: i32) -> bool {
+    if bc[BC_GUARDS] == 0 || t < 0 {
+        return false;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    return bc_guard_in(info, t, &mut seen);
+}
+
+fn bc_guard_in(info: &ProgramInfo, t: i32, seen: &mut Vec<String>) -> bool {
+    let k = tc_info_ty_kind(info, t);
+    if k == TY_ARRAY || k == TY_SLICE || k == TY_VEC || k == TY_BOX {
+        return bc_guard_in(info, tc_info_ty_a(info, t), &mut *seen);
+    }
+    if k != TY_NAMED && k != TY_TUPLE {
+        return false;
+    }
     let mut i = 0;
-    while i < bc[BC_LOOP_LEN] {
-        if loopused[i * BC_LOOP_STRIDE + 1] == lvl {
-            let v = loopused[i * BC_LOOP_STRIDE + 0];
-            if v >= 0 && v < live.len() && seq > live[v] {
-                live[v] = seq;
-            }
-            used.push(v);
+    while i < tc_info_ty_nargs(info, t) {
+        if bc_guard_in(info, tc_info_ty_arg(info, t, i), &mut *seen) {
+            return true;
         }
         i += 1;
     }
-    bc_exit_loop(&mut *bc, &mut *loopused);
-    if lvl > 1 {
-        let outer = lvl - 1;
-        let mut j = 0;
-        while j < used.len() {
-            let v = used[j];
-            let mut found = false;
-            let mut k = 0;
-            while k < bc[BC_LOOP_LEN] {
-                if loopused[k * BC_LOOP_STRIDE + 0] == v && loopused[k * BC_LOOP_STRIDE + 1] == outer {
-                    found = true;
-                }
-                k += 1;
+    if k == TY_TUPLE {
+        return false;
+    }
+    let name = tc_info_ty_named_name(info, t);
+    if name == "MutexGuard" {
+        return true;
+    }
+    let mut s = 0;
+    while s < seen.len() {
+        if seen[s] == name {
+            return false;
+        }
+        s += 1;
+    }
+    seen.push(format!("{}", name));
+    if tc_info_is_struct(info, &name) {
+        let fields = tc_info_struct_fields(info, &name);
+        let mut f = 0;
+        while f < fields.len() {
+            let ft = tc_info_struct_field_ty(info, &name, &fields[f]);
+            if bc_guard_in(info, ft, &mut *seen) {
+                return true;
             }
-            if !found {
-                let pos = bc[BC_LOOP_LEN];
-                let entries = loopused.len() / BC_LOOP_STRIDE;
-                if entries == pos {
-                    loopused.push(v);
-                    loopused.push(outer);
-                } else {
-                    loopused[pos * BC_LOOP_STRIDE + 0] = v;
-                    loopused[pos * BC_LOOP_STRIDE + 1] = outer;
-                }
-                bc[BC_LOOP_LEN] = pos + 1;
-            }
-            j += 1;
+            f += 1;
         }
     }
+    if tc_info_is_enum(info, &name) {
+        let variants = tc_info_enum_variants(info, &name);
+        let mut v = 0;
+        while v < variants.len() {
+            let ftys = tc_info_enum_variant_field_tys(info, &name, &variants[v]);
+            let mut f = 0;
+            while f < ftys.len() {
+                if bc_guard_in(info, ftys[f], &mut *seen) {
+                    return true;
+                }
+                f += 1;
+            }
+            v += 1;
+        }
+    }
+    return false;
 }
 
-// ---------- the analysis walk ----------
+// ---------- analysis walk ----------
 
 // Start-of-statement bookkeeping for the analysis pass: a
 // fresh sequence number and the current line/col. (`break` /
@@ -572,40 +718,24 @@ fn bc_live_stmt_preamble(p: &Program, bc: &mut Vec<i32>, stmt: i32) {
     bc[BC_STMT_DEPTH] = bc[BC_DEPTH];
 }
 
-fn bc_live_check_block(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, start: i32, len: i32) {
-    bc_push_scope(&mut *bc);
-    bc_live_check_stmts(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  start,  len);
-    // v1.2: a `MutexGuard` variable's loan must live until the end
-    // of its scope (the IR unlocks a guard at scope end, not at
-    // last use), so extend its liveness to the current statement
-    // sequence. v3.2: an `Option<MutexGuard<T>>` from `try_lock`
-    // holds the same loan, so it gets the same extension.
+// Pop a scope, first recording a use of each mutex guard in it.
+fn bc_live_pop_scope(info: &ProgramInfo, bc: &mut Vec<i32>, vars: &Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>) {
     let d = bc[BC_DEPTH];
-    let mut s = 0;
-    while s < bc[BC_SCOPE_LEN] {
-        if scopes[s * BC_SCOPE_STRIDE + 2] == d {
-            let gid = scopes[s * BC_SCOPE_STRIDE + 1];
-            let gty = vars[gid * BC_VAR_STRIDE + BC_VAR_TY];
-            if tc_info_ty_kind(info, gty) == TY_NAMED {
-                let nm = tc_info_ty_named_name(info, gty);
-                let mut is_guard = false;
-                if nm == "MutexGuard" {
-                    is_guard = true;
-                }
-                if nm == "Option" && tc_info_ty_nargs(info, gty) == 1 {
-                    let inner = tc_info_ty_arg(info, gty, 0);
-                    if tc_info_ty_kind(info, inner) == TY_NAMED && tc_info_ty_named_name(info, inner) == "MutexGuard" {
-                        is_guard = true;
-                    }
-                }
-                if is_guard {
-                    live[gid] = bc[BC_SEQ];
-                }
-            }
+    let mut s = bc[BC_SCOPE_LEN] - 1;
+    while s >= 0 && scopes[s * BC_SCOPE_STRIDE + 2] == d {
+        let id = scopes[s * BC_SCOPE_STRIDE + 1];
+        if bc_holds_guard(info, &*bc, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) {
+            bc_record_use(&mut *bc, &mut *live, &mut *loopused, id);
         }
-        s += 1;
+        s -= 1;
     }
     bc_scopes_pop(&mut *bc, &mut *scopes);
+}
+
+fn bc_live_check_block(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, start: i32, len: i32) {
+    bc_push_scope(&mut *bc);
+    bc_live_check_stmts(p, info, &mut *bc, fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins, start, len);
+    bc_live_pop_scope(info, &mut *bc, &*vars, &mut *scopes, &mut *live, &mut *loopused);
 }
 
 fn bc_live_check_stmts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, start: i32, len: i32) {
@@ -617,7 +747,6 @@ fn bc_live_check_stmts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname
         if kind == AST_STMT_LET {
             let name_ss = ast_text(&p.nodes, stmt);
             let id = bc_declare_unbound(p,  info, &mut *bc,  fname, &mut *vars, &mut *origins,  name_ss);
-            live.push(0);
             let value = ast_a(&p.nodes, stmt);
             if value >= 0 {
                 bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  value);
@@ -631,7 +760,6 @@ fn bc_live_check_stmts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname
             while j < llen {
                 let name_ss = p.children[lst + j];
                 let id = bc_declare_unbound(p,  info, &mut *bc,  fname, &mut *vars, &mut *origins,  name_ss);
-                live.push(0);
                 ids.push(id);
                 j += 1;
             }
@@ -655,10 +783,35 @@ fn bc_live_check_stmts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname
         } else if kind == AST_STMT_ASSIGN {
             let target = ast_a(&p.nodes, stmt);
             let value = ast_b(&p.nodes, stmt);
-            bc_live_check_assign_target(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  target);
-            bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  value);
+            // `x = value;` as a whole does not read `x`, it ends
+            // what `x` held.
+            let whole = ast_i0(&p.nodes, stmt) == AST_ASSIGN && ast_kind(&p.nodes, target) == AST_EXPR_IDENT;
+            if !whole {
+                bc_live_check_assign_target(p, info, &mut *bc, fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins, target);
+            }
+            bc_live_check_expr(p, info, &mut *bc, fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins, value);
+            if whole {
+                bc_live_check_replace(p, info, &mut *bc, &*vars, &*scopes, &mut *live, &mut *loopused, target);
+            }
+        } else if kind == AST_STMT_BREAK || kind == AST_STMT_CONTINUE {
+            bc_record_jump(&*bc, &mut *live);
         }
         i += 1;
+    }
+}
+
+// Record what `x = value;` does to the old value of `x`: a guard
+// is unlocked here, so it counts as used; anything else is gone,
+// for certain only at the top level of the loop (or fn) body.
+fn bc_live_check_replace(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, vars: &Vec<i32>, scopes: &Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, target: i32) {
+    let id = bc_lookup_var(p, scopes, &*bc, ast_text(&p.nodes, target));
+    if id < 0 {
+        return;
+    }
+    if bc_holds_guard(info, &*bc, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) {
+        bc_record_use(&mut *bc, &mut *live, &mut *loopused, id);
+    } else if bc[BC_DEPTH] == loopused[bc[BC_CUR_LOOP] * BC_LOOP_STRIDE + BC_LOOP_DEPTH] {
+        bc_record_replace(&*bc, &mut *live, id);
     }
 }
 
@@ -749,7 +902,6 @@ fn bc_live_bind_pattern(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fnam
         }
         let name_ss = ast_text(&p.nodes, pat);
         let _id = bc_declare(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
-        live.push(0);
     } else if kind == AST_PAT_TUPLE {
         let lst = ast_lst(&p.nodes, pat);
         let llen = ast_llen(&p.nodes, pat);
@@ -767,6 +919,12 @@ fn bc_live_bind_pattern(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fnam
             i += 1;
         }
     }
+}
+
+// Note the scope depth the statements of the current loop's body
+// are at.
+fn bc_live_loop_body(bc: &Vec<i32>, loopused: &mut Vec<i32>) {
+    loopused[bc[BC_CUR_LOOP] * BC_LOOP_STRIDE + BC_LOOP_DEPTH] = bc[BC_DEPTH] + 1;
 }
 
 fn bc_live_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, live: &mut Vec<i32>, loopused: &mut Vec<i32>, origins: &mut Vec<i32>, e: i32) {
@@ -884,19 +1042,21 @@ fn bc_live_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname:
     if kind == AST_EXPR_LOOP {
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
-        bc_enter_loop(&mut *bc);
+        let outer = bc_enter_loop(&mut *bc, &mut *loopused);
+        bc_live_loop_body(&*bc, &mut *loopused);
         bc_live_check_block(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  lst,  llen);
-        bc_live_exit_loop(&mut *bc, &mut *loopused, &mut *live);
+        bc_exit_loop(&mut *bc, &mut *loopused, outer);
         return;
     }
     if kind == AST_EXPR_WHILE {
         let cond = ast_a(&p.nodes, e);
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
-        bc_enter_loop(&mut *bc);
+        let outer = bc_enter_loop(&mut *bc, &mut *loopused);
         bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  cond);
+        bc_live_loop_body(&*bc, &mut *loopused);
         bc_live_check_block(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  lst,  llen);
-        bc_live_exit_loop(&mut *bc, &mut *loopused, &mut *live);
+        bc_exit_loop(&mut *bc, &mut *loopused, outer);
         return;
     }
     if kind == AST_EXPR_FOR {
@@ -905,14 +1065,14 @@ fn bc_live_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname:
         bc_push_scope(&mut *bc);
         let name_ss = ast_text(&p.nodes, e);
         let id = bc_declare(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
-        live.push(0);
-        bc_enter_loop(&mut *bc);
+        let outer = bc_enter_loop(&mut *bc, &mut *loopused);
         bc_record_use(&mut *bc, &mut *live, &mut *loopused,  id);
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
+        bc_live_loop_body(&*bc, &mut *loopused);
         bc_live_check_block(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  lst,  llen);
-        bc_live_exit_loop(&mut *bc, &mut *loopused, &mut *live);
-        bc_scopes_pop(&mut *bc, &mut *scopes);
+        bc_exit_loop(&mut *bc, &mut *loopused, outer);
+        bc_live_pop_scope(info, &mut *bc, &*vars, &mut *scopes, &mut *live, &mut *loopused);
         return;
     }
     if kind == AST_EXPR_MATCH {
@@ -927,7 +1087,7 @@ fn bc_live_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname:
             bc_push_scope(&mut *bc);
             bc_live_bind_pattern(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *origins,  pat);
             bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  body);
-            bc_scopes_pop(&mut *bc, &mut *scopes);
+            bc_live_pop_scope(info, &mut *bc, &*vars, &mut *scopes, &mut *live, &mut *loopused);
             k += 2;
         }
         return;
@@ -944,7 +1104,7 @@ fn bc_live_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname:
         bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  inner);
         return;
     }
-    if kind == AST_EXPR_TRY {
+    if kind == AST_EXPR_TRY || kind == AST_EXPR_AWAIT {
         let inner = ast_a(&p.nodes, e);
         bc_live_check_expr(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  inner);
         return;
@@ -979,16 +1139,12 @@ fn bc_live_check_closure(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fna
         i += 1;
     }
     let saved_scopes = bc_save_prefix(&*scopes, bc[BC_SCOPE_LEN] * BC_SCOPE_STRIDE);
-    let saved_loop = bc_save_prefix(&*loopused, bc[BC_LOOP_LEN] * BC_LOOP_STRIDE);
     let saved_scope_len = bc[BC_SCOPE_LEN];
     let saved_depth = bc[BC_DEPTH];
-    let saved_loop_len = bc[BC_LOOP_LEN];
-    let saved_loop_depth = bc[BC_LOOP_DEPTH];
     let saved_ordinal = bc[BC_ORDINAL];
     bc[BC_SCOPE_LEN] = 0;
     bc[BC_DEPTH] = 0;
-    bc[BC_LOOP_LEN] = 0;
-    bc[BC_LOOP_DEPTH] = 0;
+    let outer = bc_enter_loop(&mut *bc, &mut *loopused);
     bc[BC_ORDINAL] = 0;
     let cfname = format!("{}#closure{}", fname, id);
     bc_push_scope(&mut *bc);
@@ -997,7 +1153,6 @@ fn bc_live_check_closure(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fna
     while j < nparams {
         let name_ss = p.children[lst + j * 3];
         let _pid = bc_declare(p,  info, &mut *bc,  &cfname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
-        live.push(0);
         j += 1;
     }
     let mut k = 0;
@@ -1005,7 +1160,6 @@ fn bc_live_check_closure(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fna
         let cname = format!("{}", info.ss[info.closures[capbase + k * 2]]);
         let name_ss = bc_strs_find(p, &cname);
         let cid = bc_declare(p,  info, &mut *bc,  &cfname, &mut *vars, &mut *scopes, &mut *origins,  name_ss);
-        live.push(0);
         vars[cid * BC_VAR_STRIDE + BC_VAR_NO_MOVE] = 1;
         vars[cid * BC_VAR_STRIDE + BC_VAR_CAPTURE] = 1;
         k += 1;
@@ -1019,25 +1173,28 @@ fn bc_live_check_closure(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fna
         bc_live_check_expr(p,  info, &mut *bc,  &cfname, &mut *vars, &mut *scopes, &mut *live, &mut *loopused, &mut *origins,  body);
     }
     bc_restore_prefix(&mut *scopes, &saved_scopes);
-    bc_restore_prefix(&mut *loopused, &saved_loop);
     bc[BC_SCOPE_LEN] = saved_scope_len;
     bc[BC_DEPTH] = saved_depth;
-    bc[BC_LOOP_LEN] = saved_loop_len;
-    bc[BC_LOOP_DEPTH] = saved_loop_depth;
+    bc_exit_loop(&mut *bc, &mut *loopused, outer);
     bc[BC_ORDINAL] = saved_ordinal;
 }
 
 // ---------- entry point ----------
 
-// Last-use vector for one function: `live[var_id]` is the last
-// statement sequence number at which the variable was used
-// (0 = never used). Variables are declared in the same order
-// as the checking pass declares them, so ids line up.
-pub fn bc_liveness_compute(p: &Program, info: &ProgramInfo, fn_node: i32) -> Vec<i32> {
+// The uses of every variable of one function, packed (see
+// `bc_live_pack`), for the checking pass. `loops` receives the
+// function's loop table; `guards` is `bc_uses_guards`.
+pub fn bc_liveness_compute(p: &Program, info: &ProgramInfo, fn_node: i32, guards: bool, loops: &mut Vec<i32>) -> Vec<i32> {
     let mut bc = bc_state_new();
+    if guards {
+        bc[BC_GUARDS] = 1;
+    }
     let mut vars: Vec<i32> = Vec::new();
     let mut scopes: Vec<i32> = Vec::new();
-    let mut loopused: Vec<i32> = Vec::new();
+    // Loop 0: the function body, at scope depth 2.
+    loops.push(0);
+    loops.push(2);
+    loops.push(0);
     let mut origins: Vec<i32> = Vec::new();
     let mut live: Vec<i32> = Vec::new();
     let fname = program_node_text(p, fn_node);
@@ -1053,12 +1210,65 @@ pub fn bc_liveness_compute(p: &Program, info: &ProgramInfo, fn_node: i32) -> Vec
         while i < nparams {
             let name_ss = p.children[lst + i * 2];
             let _id = bc_declare(p,  info,  &mut bc,  &fname,  &mut vars,  &mut scopes,  &mut origins,  name_ss);
-            live.push(0);
             i += 1;
         }
     }
     let bstart = ast_b(&p.nodes, fn_node);
     let blen = ast_c(&p.nodes, fn_node);
-    bc_live_check_block(p,  info,  &mut bc,  &fname,  &mut vars,  &mut scopes,  &mut live,  &mut loopused,  &mut origins,  bstart,  blen);
-    return live;
+    bc_live_check_block(p,  info,  &mut bc,  &fname,  &mut vars,  &mut scopes,  &mut live,  &mut *loops,  &mut origins,  bstart,  blen);
+    return bc_live_pack(&live, bc[BC_NEXT_VAR], bc[BC_NEXT_LOOP]);
+}
+
+// Group the use log by variable, keeping the walk order:
+// `[nvars, starts.., end, entries..]`, one start per variable and
+// then one per loop (its `break`s and `continue`s), each entry
+// `[seq, loop, replaces 0/1]`.
+fn bc_live_pack(log: &Vec<i32>, nvars: i32, nloops: i32) -> Vec<i32> {
+    let groups = nvars + nloops;
+    let mut out: Vec<i32> = Vec::new();
+    out.push(nvars);
+    let mut g = 0;
+    while g < groups + 1 {
+        out.push(0);
+        g += 1;
+    }
+    // Entries per group, then where each group starts.
+    let mut i = 0;
+    while i < log.len() {
+        let at = 1 + bc_use_group(log[i], nvars);
+        out[at] = out[at] + 1;
+        i += BC_USE_STRIDE;
+    }
+    let mut next: Vec<i32> = Vec::new();
+    let mut pos = 2 + groups;
+    g = 0;
+    while g < groups {
+        let n = out[1 + g];
+        out[1 + g] = pos;
+        next.push(pos);
+        pos += n * BC_PACKED_STRIDE;
+        g += 1;
+    }
+    out[1 + groups] = pos;
+    while out.len() < pos {
+        out.push(0);
+    }
+    i = 0;
+    while i < log.len() {
+        let grp = bc_use_group(log[i], nvars);
+        let at = next[grp];
+        out[at] = log[i + 1];
+        out[at + 1] = log[i + 2];
+        out[at + 2] = log[i + 3];
+        next[grp] = at + BC_PACKED_STRIDE;
+        i += BC_USE_STRIDE;
+    }
+    return out;
+}
+
+fn bc_use_group(id: i32, nvars: i32) -> i32 {
+    if id >= 0 {
+        return id;
+    }
+    return nvars - 1 - id;
 }

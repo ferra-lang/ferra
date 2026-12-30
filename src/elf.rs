@@ -9443,7 +9443,7 @@ impl Emitter {
     /// the Result the receiver's socket type. Leaf, no frame.
     fn emit_net_clone(&mut self) {
         self.sym("ferra_net_clone");
-        self.rr(&[0x89], RDI, R10); // mov %rdi, %r10 (box)
+        self.push_reg(RDI); // save box (the allocator clobbers r10)
         self.mem_base(&[0x8B], RDI, RDI, 0); // mov (%rdi), %rdi (fd)
         self.mov_imm32_reg(RAX, 32); // dup
         self.syscall();
@@ -9451,6 +9451,7 @@ impl Emitter {
         self.jcc_local(CC_JS, "nc_clone_err");
         self.rr(&[0x89], RAX, RDI); // mov %rax, %rdi (new fd)
         self.call_sym("ferra_net_box_new");
+        self.pop_reg(R10); // box
         self.mem_base(&[0x8B], RCX, R10, 8); // mov 8(%r10), %rcx (flags)
         self.mem_base(&[0x89], RCX, RAX, 8); // mov %rcx, 8(%rax) (flags)
         self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (payload)
@@ -9458,6 +9459,7 @@ impl Emitter {
         self.call_sym("ferra_enum_new");
         self.ret();
         self.local("nc_clone_err");
+        self.pop_reg(R10); // drop the saved box
         self.lea_rip(RDI, ".Lferra_net_clone_err");
         self.call_sym("ferra_string_from");
         self.rr(&[0x89], RAX, RSI); // mov %rax, %rsi (Err payload)

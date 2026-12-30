@@ -1,0 +1,12 @@
+// The callee may store `x` in `v`: both types can hold an `&i64`.
+fn put(v: &mut Vec<&i64>, x: &i64) {
+    v.push(x);
+}
+
+fn main() {
+    let mut x: i64 = 5;
+    let mut v: Vec<&i64> = Vec::new();
+    put(&mut v, &x);
+    x = 6;
+    println!("{}", *v[0]);
+}

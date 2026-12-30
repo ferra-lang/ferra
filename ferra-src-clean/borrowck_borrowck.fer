@@ -602,7 +602,7 @@ fn bc_loan_push(loans: &mut Vec<i32>, bc: &mut Vec<i32>, root: i32, pstart: i32,
 // current statement (its last use is behind us, or it was
 // never used), and every transient loan from a previous
 // statement. Runs at the start of each statement.
-fn bc_kill_dead_loans(bc: &mut Vec<i32>, loans: &mut Vec<i32>, live: &Vec<i32>) {
+fn bc_kill_dead_loans(bc: &mut Vec<i32>, loans: &mut Vec<i32>, vars: &Vec<i32>, live: &Vec<i32>, loopused: &Vec<i32>) {
     let seq = bc[BC_SEQ];
     let mut w = 0;
     let mut r = 0;
@@ -611,7 +611,7 @@ fn bc_kill_dead_loans(bc: &mut Vec<i32>, loans: &mut Vec<i32>, live: &Vec<i32>) 
         let bvar = loans[r * BC_LOAN_STRIDE + BC_LOAN_BVAR];
         let mut keep = false;
         if bkind == BC_BORROWER_VAR {
-            if bvar >= 0 && bvar < live.len() && live[bvar] >= seq {
+            if bc_is_live(&*bc, vars, live, loopused, bvar, seq) {
                 keep = true;
             }
         } else if bkind == BC_BORROWER_ESCAPED {
@@ -675,15 +675,16 @@ fn bc_loans_extend(bc: &mut Vec<i32>, loans: &mut Vec<i32>, taken: &Vec<i32>) {
     }
 }
 
-// Drop every loan held by `var` (its old value is replaced).
-fn bc_kill_loans_of(loans: &mut Vec<i32>, bc: &mut Vec<i32>, var: i32) {
+// Drop every loan held by `var` that is older than `before`
+// (its old value is replaced).
+fn bc_kill_loans_of(loans: &mut Vec<i32>, bc: &mut Vec<i32>, var: i32, before: i32) {
     let mut w = 0;
     let mut r = 0;
     while r < bc[BC_LOAN_LEN] {
         let bkind = loans[r * BC_LOAN_STRIDE + BC_LOAN_BKIND];
         let bvar = loans[r * BC_LOAN_STRIDE + BC_LOAN_BVAR];
         let mut keep = true;
-        if bkind == BC_BORROWER_VAR && bvar == var {
+        if bkind == BC_BORROWER_VAR && bvar == var && loans[r * BC_LOAN_STRIDE + BC_LOAN_BORN] < before {
             keep = false;
         }
         if keep {
@@ -706,43 +707,214 @@ fn bc_kill_loans_of(loans: &mut Vec<i32>, bc: &mut Vec<i32>, var: i32) {
 // `Move`) or duplicate them there (for a `&T`, which is `Copy`
 // and stays live in the source too).
 fn bc_transfer_loans(loans: &mut Vec<i32>, bc: &mut Vec<i32>, from: i32, dest: i32, copy: bool) {
+    let mut dupes: Vec<i32> = Vec::new();
+    bc_loans_held_by(&*loans, 0, bc[BC_LOAN_LEN] * BC_LOAN_STRIDE, from, &mut dupes);
+    // v4.12.3: `x = f(x)` reads the loans `x` held before.
+    bc_loans_held_by(&*bc, BC_NSLOTS, bc.len(), from, &mut dupes);
+    if !copy {
+        let now = bc[BC_NEXT_LOAN] + 0;
+        bc_kill_loans_of(&mut *loans, &mut *bc, from, now);
+    }
     let bkind = bc_dest_to_borrower(dest);
     let bvar = bc_dest_to_bvar(dest);
-    if copy {
-        if dest >= 0 || dest == BC_DEST_ESCAPED {
-            let n = bc[BC_LOAN_LEN];
-            let mut dupes: Vec<i32> = Vec::new();
-            let mut i = 0;
-            while i < n {
-                if loans[i * BC_LOAN_STRIDE + BC_LOAN_BKIND] == BC_BORROWER_VAR && loans[i * BC_LOAN_STRIDE + BC_LOAN_BVAR] == from {
-                    let mut s = 0;
-                    while s < BC_LOAN_STRIDE {
-                        dupes.push(loans[i * BC_LOAN_STRIDE + s]);
-                        s += 1;
-                    }
-                    dupes[dupes.len() - BC_LOAN_STRIDE + BC_LOAN_BKIND] = bkind;
-                    dupes[dupes.len() - BC_LOAN_STRIDE + BC_LOAN_BVAR] = bvar;
-                }
-                i += 1;
-            }
-            let mut j = 0;
-            while j + BC_LOAN_STRIDE <= dupes.len() {
-                bc_loan_push(&mut *loans, &mut *bc,  dupes[j + 0],  dupes[j + 1],  dupes[j + 2],  dupes[j + 3],  dupes[j + 4],  dupes[j + 5],  dupes[j + 6],  dupes[j + 7],  dupes[j + 8]);
-                j += BC_LOAN_STRIDE;
+    let mut j = 0;
+    while j + BC_LOAN_STRIDE <= dupes.len() {
+        bc_loan_push(&mut *loans, &mut *bc, dupes[j + 0], dupes[j + 1], dupes[j + 2], dupes[j + 3], bkind, bvar, dupes[j + 6], dupes[j + 7], dupes[j + 8]);
+        j += BC_LOAN_STRIDE;
+    }
+}
+
+// Append to `out` the loans in `list[from..to]` that variable `id`
+// holds.
+fn bc_loans_held_by(list: &Vec<i32>, from: i32, to: i32, id: i32, out: &mut Vec<i32>) {
+    let mut at = from;
+    while at + BC_LOAN_STRIDE <= to {
+        if list[at + BC_LOAN_BKIND] == BC_BORROWER_VAR && list[at + BC_LOAN_BVAR] == id {
+            let mut s = 0;
+            while s < BC_LOAN_STRIDE {
+                out.push(list[at + s]);
+                s += 1;
             }
         }
-    } else {
+        at += BC_LOAN_STRIDE;
+    }
+}
+
+// Whether the loans at `a[ai..]` and `b[bi..]` say the same thing
+// (when and where they were made does not matter).
+fn bc_loan_same(paths: &Vec<i32>, a: &Vec<i32>, ai: i32, b: &Vec<i32>, bi: i32) -> bool {
+    if a[ai + BC_LOAN_ROOT] != b[bi + BC_LOAN_ROOT] || a[ai + BC_LOAN_BKIND] != b[bi + BC_LOAN_BKIND] || a[ai + BC_LOAN_BVAR] != b[bi + BC_LOAN_BVAR] {
+        return false;
+    }
+    if a[ai + BC_LOAN_MUT] != b[bi + BC_LOAN_MUT] || a[ai + BC_LOAN_FREEZE] != b[bi + BC_LOAN_FREEZE] || a[ai + BC_LOAN_DERIVED] != b[bi + BC_LOAN_DERIVED] {
+        return false;
+    }
+    return bc_same_steps(paths, a[ai + BC_LOAN_PSTART], a[ai + BC_LOAN_PLEN], b[bi + BC_LOAN_PSTART], b[bi + BC_LOAN_PLEN]);
+}
+
+fn bc_same_steps(paths: &Vec<i32>, a: i32, alen: i32, b: i32, blen: i32) -> bool {
+    if alen != blen {
+        return false;
+    }
+    let mut i = 0;
+    while i < alen {
+        if paths[a + i] != paths[b + i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Whether a loan like the one at `one[at..]` is in the first `len`
+// numbers of `list` (from `start` on).
+fn bc_loan_in(paths: &Vec<i32>, list: &Vec<i32>, start: i32, len: i32, one: &Vec<i32>, at: i32) -> bool {
+    let mut l = start;
+    while l + BC_LOAN_STRIDE <= len {
+        if bc_loan_same(paths, list, l, one, at) {
+            return true;
+        }
+        l += BC_LOAN_STRIDE;
+    }
+    return false;
+}
+
+// Push a copy of the loan at `one[at..]` held by `bkind`/`bvar`,
+// keeping its age, unless there is one already.
+fn bc_loan_lend(loans: &mut Vec<i32>, bc: &mut Vec<i32>, paths: &Vec<i32>, one: &Vec<i32>, at: i32, bkind: i32, bvar: i32) {
+    let mut l: Vec<i32> = Vec::new();
+    let mut s = 0;
+    while s < BC_LOAN_STRIDE {
+        l.push(one[at + s]);
+        s += 1;
+    }
+    l[BC_LOAN_BKIND] = bkind;
+    l[BC_LOAN_BVAR] = bvar;
+    if !bc_loan_in(paths, &*loans, 0, bc[BC_LOAN_LEN] * BC_LOAN_STRIDE, &l, 0) {
+        bc_loans_extend(&mut *bc, &mut *loans, &l);
+    }
+}
+
+// v4.12.3: the value just computed flows into `dest`, so `dest`
+// holds what its evaluation borrowed: the transient loans made
+// since `mark`. They stay transient too, until the statement ends.
+fn bc_adopt(loans: &mut Vec<i32>, bc: &mut Vec<i32>, paths: &Vec<i32>, mark: i32, dest: i32) {
+    if dest == BC_DEST_TRANSIENT {
+        return;
+    }
+    let bkind = bc_dest_to_borrower(dest);
+    let bvar = bc_dest_to_bvar(dest);
+    let mut taken: Vec<i32> = Vec::new();
+    let end = bc[BC_LOAN_LEN] * BC_LOAN_STRIDE;
+    let mut at = 0;
+    while at < end {
+        if loans[at + BC_LOAN_BORN] >= mark && loans[at + BC_LOAN_BKIND] == BC_BORROWER_TRANSIENT && (bkind != BC_BORROWER_VAR || loans[at + BC_LOAN_ROOT] != bvar) {
+            let mut s = 0;
+            while s < BC_LOAN_STRIDE {
+                taken.push(loans[at + s]);
+                s += 1;
+            }
+        }
+        at += BC_LOAN_STRIDE;
+    }
+    let mut j = 0;
+    while j < taken.len() {
+        bc_loan_lend(&mut *loans, &mut *bc, paths, &taken, j, bkind, bvar);
+        j += BC_LOAN_STRIDE;
+    }
+}
+
+// The variable a value is read out of: `v` for `v`, `v.f`, `v[i]`,
+// `*v`, `&v` and `v.method()`; -1 when there is none.
+fn bc_base_var(p: &Program, scopes: &Vec<i32>, bc: &Vec<i32>, e: i32) -> i32 {
+    let kind = ast_kind(&p.nodes, e);
+    if kind == AST_EXPR_IDENT {
+        return bc_lookup_var(p, scopes, bc, ast_text(&p.nodes, e));
+    }
+    if kind == AST_EXPR_FIELD || kind == AST_EXPR_INDEX {
+        return bc_base_var(p, scopes, bc, ast_a(&p.nodes, e));
+    }
+    if kind == AST_EXPR_UNARY {
+        let op = ast_i0(&p.nodes, e);
+        if op == AST_UN_DEREF || op == AST_UN_REF || op == AST_UN_REFMUT {
+            return bc_base_var(p, scopes, bc, ast_a(&p.nodes, e));
+        }
+    }
+    if kind == AST_EXPR_CALL {
+        let callee = ast_a(&p.nodes, e);
+        if ast_kind(&p.nodes, callee) == AST_EXPR_FIELD {
+            return bc_base_var(p, scopes, bc, ast_a(&p.nodes, callee));
+        }
+    }
+    return -1;
+}
+
+// v4.12.3: a `&mut` anywhere in the type: writing through it
+// reaches storage the value does not own.
+fn bc_contains_mut_ref(info: &ProgramInfo, t: i32) -> bool {
+    if t < 0 {
+        return false;
+    }
+    let k = tc_info_ty_kind(info, t);
+    if k == TY_REF && tc_info_ty_b(info, t) == 1 {
+        return true;
+    }
+    if k == TY_REF || k == TY_ARRAY || k == TY_SLICE || k == TY_VEC || k == TY_BOX {
+        return bc_contains_mut_ref(info, tc_info_ty_a(info, t));
+    }
+    if k == TY_TUPLE || k == TY_NAMED {
         let mut i = 0;
-        while i < bc[BC_LOAN_LEN] {
-            if loans[i * BC_LOAN_STRIDE + BC_LOAN_BKIND] == BC_BORROWER_VAR && loans[i * BC_LOAN_STRIDE + BC_LOAN_BVAR] == from {
-                loans[i * BC_LOAN_STRIDE + BC_LOAN_BKIND] = bkind;
-                loans[i * BC_LOAN_STRIDE + BC_LOAN_BVAR] = bvar;
-                loans[i * BC_LOAN_STRIDE + BC_LOAN_BORN] = bc[BC_NEXT_LOAN];
-                bc[BC_NEXT_LOAN] = bc[BC_NEXT_LOAN] + 1;
+        while i < tc_info_ty_nargs(info, t) {
+            if bc_contains_mut_ref(info, tc_info_ty_arg(info, t, i)) {
+                return true;
             }
             i += 1;
         }
     }
+    return false;
+}
+
+// v4.12.3: a value of this type can hold a loan: a reference, or a
+// lock guard.
+fn bc_carries_borrow(info: &ProgramInfo, bc: &Vec<i32>, t: i32) -> bool {
+    return tc_info_ty_contains_ref(info, t) || bc_holds_guard(info, bc, t);
+}
+
+// v4.12.3: whether the place dies with this function: a local, or
+// a part of a parameter that is not behind a reference.
+fn bc_owned_by_fn(info: &ProgramInfo, vars: &Vec<i32>, paths: &Vec<i32>, root: i32, pstart: i32, plen: i32) -> bool {
+    if vars[root * BC_VAR_STRIDE + BC_VAR_DEPTH] > 1 {
+        return true;
+    }
+    let ty = vars[root * BC_VAR_STRIDE + BC_VAR_TY];
+    let k = tc_info_ty_kind(info, ty);
+    if k == TY_REF || k == TY_RAWPTR {
+        return false;
+    }
+    return !(plen > 0 && paths[pstart] == BC_STEP_DEREF && tc_info_ty_contains_ref(info, ty));
+}
+
+fn bc_list_has(list: &Vec<i32>, x: i32) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        if list[i] == x {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// The borrow origins of variable `id`, as a list of its own.
+fn bc_var_origins(vars: &Vec<i32>, origins: &Vec<i32>, id: i32) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = vars[id * BC_VAR_STRIDE + BC_VAR_BSTART] * BC_ORIGIN_STRIDE;
+    let end = i + vars[id * BC_VAR_STRIDE + BC_VAR_BLEN] * BC_ORIGIN_STRIDE;
+    while i < end {
+        out.push(origins[i]);
+        i += 1;
+    }
+    return out;
 }
 
 fn bc_dest_to_borrower(dest: i32) -> i32 {
@@ -1024,6 +1196,7 @@ fn bc_create_borrow(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: 
         }
     }
     let bkind = bc_dest_to_borrower(dest);
+    let entry = bc[BC_NEXT_LOAN] + 0;
     let bvar = bc_dest_to_bvar(dest);
     let mut derived_from = -1;
     if bc_pr_ninter(res) > 0 {
@@ -1083,6 +1256,29 @@ fn bc_create_borrow(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: 
             l += 1;
         }
         x += 1;
+    }
+    // v4.12.3: `&v` where `v` holds borrows: the new reference
+    // reaches them too.
+    let mut h = 0;
+    while h < n {
+        let root = bc_pr_root(res, h);
+        if bkind != BC_BORROWER_VAR || bvar != root {
+            let end = bc[BC_LOAN_LEN] * BC_LOAN_STRIDE;
+            let mut at = 0;
+            while at < end {
+                if loans[at + BC_LOAN_FREEZE] == 0 && loans[at + BC_LOAN_BORN] < entry && loans[at + BC_LOAN_BKIND] == BC_BORROWER_VAR && loans[at + BC_LOAN_BVAR] == root {
+                    let mut s = 0;
+                    while s < BC_LOAN_STRIDE {
+                        extra.push(loans[at + s]);
+                        s += 1;
+                    }
+                    extra[extra.len() - BC_LOAN_STRIDE + BC_LOAN_BKIND] = bkind;
+                    extra[extra.len() - BC_LOAN_STRIDE + BC_LOAN_BVAR] = bvar;
+                }
+                at += BC_LOAN_STRIDE;
+            }
+        }
+        h += 1;
     }
     let mut y = 0;
     while y + BC_LOAN_STRIDE <= extra.len() {
@@ -1144,6 +1340,116 @@ fn bc_union_origins_into(out: &mut Vec<i32>, paths: &Vec<i32>, other: &Vec<i32>)
     }
 }
 
+// Origins of `&inner` / `&mut inner`.
+fn bc_ref_origins(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &mut Vec<i32>, inner: i32) -> Vec<i32> {
+    // v4.10: `&s[a..b]` is an owned String copy.
+    if ast_kind(&p.nodes, inner,
+    ) == AST_EXPR_INDEX && ast_kind(&p.nodes, ast_b(&p.nodes, inner)) == AST_EXPR_RANGE {
+        let sbase = ast_a(&p.nodes, inner);
+        let sbt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, vars, scopes, bc, origins, &*paths, sbase));
+        let sbk = tc_info_ty_kind(info, sbt);
+        if sbk == TY_STRING || sbk == TY_STR {
+            let out: Vec<i32> = Vec::new();
+            return out;
+        }
+    }
+    let res = bc_resolve_place(p,  info,  vars,  scopes,  bc,  origins, &*paths,  inner);
+    let mut out: Vec<i32> = Vec::new();
+    if bc_pr_nroots(&res) == 0 {
+        // A borrow of a literal promotes to a constant
+        // (empty origins); a borrow of a place-shaped
+        // non-place has unknown origins; anything else
+        // borrows a temporary.
+        if !bc_is_literal(inner,  p) {
+            if bc_is_place_shaped(inner,  p) {
+                out.push(BC_ORG_UNKNOWN);
+                out.push(-1);
+                out.push(-1);
+                out.push(0);
+            } else {
+                out.push(BC_ORG_TEMP);
+                out.push(-1);
+                out.push(-1);
+                out.push(0);
+            }
+        }
+    } else {
+        let n = bc_pr_nroots(&res);
+        let mut i = 0;
+        while i < n {
+            let root = bc_pr_root(&res,  i);
+            let plen = bc_pr_plen(&res,  i);
+            let pstart = paths.len();
+            let mut j = 0;
+            while j < plen {
+                paths.push(bc_pr_step(&res,  i,  j));
+                j += 1;
+            }
+            out.push(BC_ORG_LOCAL);
+            out.push(root);
+            out.push(pstart);
+            out.push(plen);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// The origins of the places in `res`.
+fn bc_res_origins(paths: &mut Vec<i32>, res: &Vec<i32>) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < bc_pr_nroots(res) {
+        let plen = bc_pr_plen(res, i);
+        out.push(BC_ORG_LOCAL);
+        out.push(bc_pr_root(res, i));
+        out.push(paths.len());
+        out.push(plen);
+        let mut j = 0;
+        while j < plen {
+            paths.push(bc_pr_step(res, i, j));
+            j += 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// v4.12.3: what a method call hands to the callee as `self`
+// (mirrors `receiver_borrow`): 0 nothing that holds a borrow, 1
+// the receiver itself, 2 a borrow of the receiver, 3 a borrow of
+// what the receiver, a reference variable, points to.
+fn bc_receiver_kind(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, callee: i32) -> i32 {
+    if ast_kind(&p.nodes, callee) != AST_EXPR_FIELD {
+        return 0;
+    }
+    let base = ast_a(&p.nodes, callee);
+    let mname = program_node_text(p, callee);
+    let bt = bc_expr_ty(p, info, vars, scopes, bc, origins, paths, base);
+    if bc_resolve_trait_call(p, info, vars, scopes, bc, origins, paths, base, &mname) > 0 {
+        if ast_kind(&p.nodes, base) == AST_EXPR_IDENT && bt >= 0 && tc_info_ty_kind(info, bt) == TY_REF {
+            return 3;
+        }
+        return 2;
+    }
+    if tc_info_ty_contains_ref(info, bt) {
+        return 1;
+    }
+    return 0;
+}
+
+fn bc_receiver_origins(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &mut Vec<i32>, base: i32, how: i32) -> Vec<i32> {
+    if how == 3 {
+        let id = bc_lookup_var(p, scopes, bc, ast_text(&p.nodes, base));
+        let res = bc_resolve_deref_var(info, vars, origins, &*paths, id);
+        return bc_res_origins(&mut *paths, &res);
+    }
+    if how == 2 {
+        return bc_ref_origins(p, info, vars, scopes, bc, origins, &mut *paths, base);
+    }
+    return bc_expr_borrow_of(p, info, vars, scopes, bc, origins, &mut *paths, base);
+}
+
 // Origins of the reference(s) a value expression may hold.
 // Empty means "holds no reference to a local". `Unknown` is
 // listed explicitly when the origin cannot be determined.
@@ -1159,7 +1465,10 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         let mut out: Vec<i32> = Vec::new();
         if id >= 0 {
             let bstart = vars[id * BC_VAR_STRIDE + BC_VAR_BSTART];
-            let blen = vars[id * BC_VAR_STRIDE + BC_VAR_BLEN];
+            let mut blen = vars[id * BC_VAR_STRIDE + BC_VAR_BLEN] + 0;
+            if blen > 0 && bc_holds_no_borrow(info, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) {
+                blen = 0;
+            }
             let mut i = 0;
             while i < blen {
                 out.push(origins[(bstart + i) * BC_ORIGIN_STRIDE + 0]);
@@ -1187,57 +1496,7 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         let op = ast_i0(&p.nodes, e);
         let inner = ast_a(&p.nodes, e);
         if op == AST_UN_REF || op == AST_UN_REFMUT {
-            // v4.10: `&s[a..b]` is an owned String copy.
-            if ast_kind(&p.nodes, inner,
-            ) == AST_EXPR_INDEX && ast_kind(&p.nodes, ast_b(&p.nodes, inner)) == AST_EXPR_RANGE {
-                let sbase = ast_a(&p.nodes, inner);
-                let sbt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, vars, scopes, bc, origins, &*paths, sbase));
-                let sbk = tc_info_ty_kind(info, sbt);
-                if sbk == TY_STRING || sbk == TY_STR {
-                    let out: Vec<i32> = Vec::new();
-                    return out;
-                }
-            }
-            let res = bc_resolve_place(p,  info,  vars,  scopes,  bc,  origins, &*paths,  inner);
-            let mut out: Vec<i32> = Vec::new();
-            if bc_pr_nroots(&res) == 0 {
-                // A borrow of a literal promotes to a constant
-                // (empty origins); a borrow of a place-shaped
-                // non-place has unknown origins; anything else
-                // borrows a temporary.
-                if !bc_is_literal(inner,  p) {
-                    if bc_is_place_shaped(inner,  p) {
-                        out.push(BC_ORG_UNKNOWN);
-                        out.push(-1);
-                        out.push(-1);
-                        out.push(0);
-                    } else {
-                        out.push(BC_ORG_TEMP);
-                        out.push(-1);
-                        out.push(-1);
-                        out.push(0);
-                    }
-                }
-            } else {
-                let n = bc_pr_nroots(&res);
-                let mut i = 0;
-                while i < n {
-                    let root = bc_pr_root(&res,  i);
-                    let plen = bc_pr_plen(&res,  i);
-                    let pstart = paths.len();
-                    let mut j = 0;
-                    while j < plen {
-                        paths.push(bc_pr_step(&res,  i,  j));
-                        j += 1;
-                    }
-                    out.push(BC_ORG_LOCAL);
-                    out.push(root);
-                    out.push(pstart);
-                    out.push(plen);
-                    i += 1;
-                }
-            }
-            return out;
+            return bc_ref_origins(p, info, vars, scopes, bc, origins, &mut *paths, inner);
         }
         if op == AST_UN_DEREF {
             let it = bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins, &*paths,  inner);
@@ -1303,6 +1562,11 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
         }
         let mut out: Vec<i32> = Vec::new();
         let mut saw_ref_arg = false;
+        let how = bc_receiver_kind(p, info, vars, scopes, bc, origins, &*paths, callee);
+        if how > 0 {
+            saw_ref_arg = true;
+            out = bc_receiver_origins(p, info, vars, scopes, bc, origins, &mut *paths, ast_a(&p.nodes, callee), how);
+        }
         let mut i = 0;
         while i < llen {
             let arg = p.children[lst + i];
@@ -1322,7 +1586,12 @@ fn bc_expr_borrow_of(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &
     }
     if kind == AST_EXPR_INDEX || kind == AST_EXPR_FIELD {
         let base = ast_a(&p.nodes, e);
-        return bc_expr_borrow_of(p,  info,  vars,  scopes,  bc,  origins, &mut *paths,  base);
+        let mut out = bc_expr_borrow_of(p,  info,  vars,  scopes,  bc,  origins, &mut *paths,  base);
+        // v4.12.3: a number read out of `*v` does not borrow `v`.
+        if out.len() > 0 && bc_holds_no_borrow(info, bc_expr_ty(p, info, vars, scopes, bc, origins, &*paths, e)) {
+            out.truncate(0);
+        }
+        return out;
     }
     if kind == AST_EXPR_STRUCT {
         let mut out: Vec<i32> = Vec::new();
@@ -1457,7 +1726,7 @@ fn bc_check_origins_store(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, 
     }
 }
 
-fn bc_check_origins_escape(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &Vec<i32>, info: &ProgramInfo, origins_list: &Vec<i32>, max_depth: i32, ctx: i32) {
+fn bc_check_origins_escape(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &Vec<i32>, info: &ProgramInfo, paths: &Vec<i32>, origins_list: &Vec<i32>, max_depth: i32, ctx: i32) {
     let n = origins_list.len() / BC_ORIGIN_STRIDE;
     let mut i = 0;
     while i < n {
@@ -1494,10 +1763,15 @@ fn bc_check_origins_escape(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>,
                 bc_fail_cur(p, &mut *bc, &mut *em,  msg);
                 return;
             }
-            if vars[root * BC_VAR_STRIDE + BC_VAR_DEPTH] > max_depth {
+            let local = vars[root * BC_VAR_STRIDE + BC_VAR_DEPTH] > max_depth;
+            if local || (ctx == BC_ESC_RETURN && bc_owned_by_fn(info, vars, paths, root, origins_list[i * BC_ORIGIN_STRIDE + 2], origins_list[i * BC_ORIGIN_STRIDE + 3])) {
                 let name = bc_var_name(p,  vars,  root);
                 if ctx == BC_ESC_RETURN {
-                    let msg = format!("cannot return a reference to local variable `{}`", name);
+                    let mut what = "parameter";
+                    if local {
+                        what = "local variable";
+                    }
+                    let msg = format!("cannot return a reference to {} `{}`", what, name);
                     bc_fail_cur(p, &mut *bc, &mut *em,  msg);
                 } else {
                     let msg = format!("borrowed value `{}` does not live long enough", name);
@@ -1518,6 +1792,54 @@ fn bc_check_origins_escape(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>,
         }
         i += 1;
     }
+}
+
+// `&inner` escapes: every place it may point to must live on.
+fn bc_check_escaped_ref(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &Vec<i32>, scopes: &Vec<i32>, origins: &Vec<i32>, paths: &mut Vec<i32>, inner: i32, max_depth: i32, ctx: i32) {
+    // v4.10: `&s[a..b]` is an owned String copy.
+    if ast_kind(&p.nodes, inner,
+    ) == AST_EXPR_INDEX && ast_kind(&p.nodes, ast_b(&p.nodes, inner)) == AST_EXPR_RANGE {
+        let sbase = ast_a(&p.nodes, inner);
+        let sbt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, vars, scopes, &*bc, origins, &*paths, sbase));
+        let sbk = tc_info_ty_kind(info, sbt);
+        if sbk == TY_STRING || sbk == TY_STR {
+            return;
+        }
+    }
+    let res = bc_resolve_place(p,  info,  vars,  scopes, &*bc,  origins, &*paths,  inner);
+    if bc_pr_nroots(&res) == 0 {
+        if bc_is_literal(inner,  p) {
+            return;
+        }
+        if ctx == BC_ESC_RETURN {
+            let msg = "cannot return a reference to a temporary value".to_string();
+            bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+        } else {
+            let msg = "borrowed value does not live long enough".to_string();
+            bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+        }
+        return;
+    }
+    let mut olist: Vec<i32> = Vec::new();
+    let n = bc_pr_nroots(&res);
+    let mut i = 0;
+    while i < n {
+        let root = bc_pr_root(&res,  i);
+        let plen = bc_pr_plen(&res,  i);
+        let pstart = paths.len();
+        let mut j = 0;
+        while j < plen {
+            paths.push(bc_pr_step(&res,  i,  j));
+            j += 1;
+        }
+        olist.push(BC_ORG_LOCAL);
+        olist.push(root);
+        olist.push(pstart);
+        olist.push(plen);
+        i += 1;
+    }
+    bc_check_origins_escape(p, &mut *bc, &mut *em,  vars,  info, &*paths,  &olist,  max_depth,  ctx);
+    return;
 }
 
 // Check that no borrow inside a value that escapes (a
@@ -1547,7 +1869,7 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
                 olist.push(origins[(bstart + i) * BC_ORIGIN_STRIDE + 3]);
                 i += 1;
             }
-            bc_check_origins_escape(p, &mut *bc, &mut *em,  vars,  info,  &olist,  max_depth,  ctx);
+            bc_check_origins_escape(p, &mut *bc, &mut *em,  vars,  info, &*paths,  &olist,  max_depth,  ctx);
         }
         return;
     }
@@ -1568,49 +1890,7 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
         let op = ast_i0(&p.nodes, e);
         let inner = ast_a(&p.nodes, e);
         if op == AST_UN_REF || op == AST_UN_REFMUT {
-            // v4.10: `&s[a..b]` is an owned String copy.
-            if ast_kind(&p.nodes, inner,
-            ) == AST_EXPR_INDEX && ast_kind(&p.nodes, ast_b(&p.nodes, inner)) == AST_EXPR_RANGE {
-                let sbase = ast_a(&p.nodes, inner);
-                let sbt = tc_info_ty_strip_refs(info, bc_expr_ty(p, info, vars, scopes, &*bc, origins, &*paths, sbase));
-                let sbk = tc_info_ty_kind(info, sbt);
-                if sbk == TY_STRING || sbk == TY_STR {
-                    return;
-                }
-            }
-            let res = bc_resolve_place(p,  info,  vars,  scopes, &*bc,  origins, &*paths,  inner);
-            if bc_pr_nroots(&res) == 0 {
-                if bc_is_literal(inner,  p) {
-                    return;
-                }
-                if ctx == BC_ESC_RETURN {
-                    let msg = "cannot return a reference to a temporary value".to_string();
-                    bc_fail_cur(p, &mut *bc, &mut *em,  msg);
-                } else {
-                    let msg = "borrowed value does not live long enough".to_string();
-                    bc_fail_cur(p, &mut *bc, &mut *em,  msg);
-                }
-                return;
-            }
-            let mut olist: Vec<i32> = Vec::new();
-            let n = bc_pr_nroots(&res);
-            let mut i = 0;
-            while i < n {
-                let root = bc_pr_root(&res,  i);
-                let plen = bc_pr_plen(&res,  i);
-                let pstart = paths.len();
-                let mut j = 0;
-                while j < plen {
-                    paths.push(bc_pr_step(&res,  i,  j));
-                    j += 1;
-                }
-                olist.push(BC_ORG_LOCAL);
-                olist.push(root);
-                olist.push(pstart);
-                olist.push(plen);
-                i += 1;
-            }
-            bc_check_origins_escape(p, &mut *bc, &mut *em,  vars,  info,  &olist,  max_depth,  ctx);
+            bc_check_escaped_ref(p, info, &mut *bc, &mut *em, vars, scopes, origins, &mut *paths, inner, max_depth, ctx);
             return;
         }
         if op == AST_UN_DEREF {
@@ -1636,7 +1916,22 @@ fn bc_check_escaped_value(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
         let callee = ast_a(&p.nodes, e);
         if ast_kind(&p.nodes, callee) == AST_EXPR_IDENT {
             let name = program_node_text(p, callee);
-            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "assert!" || name == "assert_eq!" || name == "String::from" || name == "vec!" {
+            if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "assert!" || name == "assert_eq!" || name == "String::from" {
+                return;
+            }
+        }
+        let how = bc_receiver_kind(p, info, vars, scopes, &*bc, origins, &*paths, callee);
+        if how > 0 {
+            let recv = ast_a(&p.nodes, callee);
+            if how == 1 {
+                bc_check_escaped_value(p, info, &mut *bc, &mut *em, vars, scopes, origins, &mut *paths, recv, max_depth, ctx);
+            } else if how == 2 {
+                bc_check_escaped_ref(p, info, &mut *bc, &mut *em, vars, scopes, origins, &mut *paths, recv, max_depth, ctx);
+            } else {
+                let olist = bc_receiver_origins(p, info, vars, scopes, &*bc, origins, &mut *paths, recv, how);
+                bc_check_origins_escape(p, &mut *bc, &mut *em, vars, info, &*paths, &olist, max_depth, ctx);
+            }
+            if bc[BC_OK] == 0 {
                 return;
             }
         }
@@ -2103,6 +2398,9 @@ fn bc_callable_ret_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: 
 // Mirrors `ast_type_to_string` (`ast_ast.fer`) plus the
 // substitution `expand` does for trait signatures.
 fn bc_ast_ty_str_self(p: &Program, ty: i32, recv: &str) -> String {
+    if ty < 0 {
+        return "()".to_string();
+    }
     let kind = ast_kind(&p.nodes, ty);
     if kind == AST_TYPE_UNIT {
         return "()".to_string();
@@ -2202,21 +2500,19 @@ fn bc_ast_ty_str_self(p: &Program, ty: i32, recv: &str) -> String {
 // method, or a type with no impl target). The stripped
 // receiver type is pushed into `recv_out` when a method is
 // found. Mirrors `resolve_trait_call` in `src/borrowck.rs`:
-// a type-parameter receiver resolves through the current
-// function's bounds (only when `fname` names a function —
-// pass "" for the concrete-only case, where no bounds are
-// in scope); a concrete receiver resolves through
+// a type-parameter receiver resolves through the bounds of the
+// function being checked (`bc[BC_FN]`, -1 inside a closure); a concrete receiver resolves through
 // `trait_impls` by erased mangle. Ambiguity is swallowed
 // here (returns -1): the type checker already rejected it.
 // Types with no impl target (slices, arrays, tuples, `&str`,
 // `()`, ranges, `!`, errors) never resolve.
-fn bc_trait_method_for(p: &Program, info: &ProgramInfo, fname: &str, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, base: i32, mname: &str, recv_out: &mut Vec<i32>) -> i32 {
+fn bc_trait_method_for(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, base: i32, mname: &str, recv_out: &mut Vec<i32>) -> i32 {
     let bt = bc_expr_ty(p,  info,  vars,  scopes,  bc,  origins,  paths,  base);
     if bt < 0 {
         return -1;
     }
     let stripped = tc_info_ty_strip_refs(info, bt);
-    let fidx = tc_info_fn(info, fname);
+    let fidx = bc[BC_FN];
     if fidx >= 0 && tc_info_ty_kind(info, stripped) == TY_NAMED && tc_info_ty_nargs(info, stripped) == 0 {
         let tname = tc_info_ty_named_name(info, stripped);
         let tps = tc_info_fn_type_params(info, fidx);
@@ -2268,9 +2564,9 @@ fn bc_trait_method_for(p: &Program, info: &ProgramInfo, fname: &str, vars: &Vec<
 
 // Self kind of a trait call on `base` (0 by value, 1 `&self`,
 // 2 `&mut self`), or -1 when it is not a trait call.
-fn bc_resolve_trait_call(p: &Program, info: &ProgramInfo, fname: &str, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, base: i32, mname: &str) -> i32 {
+fn bc_resolve_trait_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, base: i32, mname: &str) -> i32 {
     let mut recv_out: Vec<i32> = Vec::new();
-    let mnode = bc_trait_method_for(p, info, fname, vars, scopes, bc, origins, paths, base, mname, &mut recv_out);
+    let mnode = bc_trait_method_for(p, info, vars, scopes, bc, origins, paths, base, mname, &mut recv_out);
     if mnode < 0 {
         return -1;
     }
@@ -2283,9 +2579,9 @@ fn bc_resolve_trait_call(p: &Program, info: &ProgramInfo, fname: &str, vars: &Ve
 // replaced by the receiver type, then looked up in the type
 // arena (mirrors `expr_ty`'s trait arm in
 // `src/borrowck.rs`).
-fn bc_trait_ret_ty(p: &Program, info: &ProgramInfo, fname: &str, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, base: i32, mname: &str) -> i32 {
+fn bc_trait_ret_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, base: i32, mname: &str) -> i32 {
     let mut recv_out: Vec<i32> = Vec::new();
-    let mnode = bc_trait_method_for(p, info, fname, vars, scopes, bc, origins, paths, base, mname, &mut recv_out);
+    let mnode = bc_trait_method_for(p, info, vars, scopes, bc, origins, paths, base, mname, &mut recv_out);
     if mnode < 0 {
         return -1;
     }
@@ -2294,6 +2590,82 @@ fn bc_trait_ret_ty(p: &Program, info: &ProgramInfo, fname: &str, vars: &Vec<i32>
     let ret_node = ast_a(&p.nodes, mnode);
     let s = bc_ast_ty_str_self(p, ret_node, &recv_str);
     return tc_info_find_ty(info, &s);
+}
+
+// The type a call of function `f` returns, with the type
+// parameters its arguments decide filled in.
+fn bc_call_ret_ty(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, f: i32, args_start: i32, args_len: i32) -> i32 {
+    let ret = tc_info_fn_ret(info, f);
+    let tps = tc_info_fn_type_params(info, f);
+    if tps.len() == 0 {
+        return ret;
+    }
+    let mut names: Vec<String> = Vec::new();
+    let mut binds: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args_len && i < tc_info_fn_nparams(info, f) {
+        let at = bc_expr_ty(p, info, vars, scopes, bc, origins, paths, p.children[args_start + i]);
+        bc_bind_tparams(info, tc_info_fn_param_ty(info, f, i), at, &tps, &mut names, &mut binds);
+        i += 1;
+    }
+    let s = bc_ty_subst_str(&tc_info_ty_string(info, ret), &names, &binds);
+    let t = tc_info_find_ty(info, &s);
+    if t == -1 {
+        return ret;
+    }
+    return t;
+}
+
+// Match the parameter type `pat` against the argument type `ty`,
+// adding what each type parameter in `tps` stands for (rendered) to
+// `names` / `binds`. Mirrors `bind_tparams`.
+fn bc_bind_tparams(info: &ProgramInfo, pat: i32, ty: i32, tps: &Vec<String>, names: &mut Vec<String>, binds: &mut Vec<String>) {
+    if pat < 0 || ty < 0 {
+        return;
+    }
+    let pk = tc_info_ty_kind(info, pat);
+    let tk = tc_info_ty_kind(info, ty);
+    if pk == TY_NAMED && tc_info_ty_nargs(info, pat) == 0 {
+        let n = tc_info_ty_named_name(info, pat);
+        if bc_strs_have(tps, &n) {
+            if tk != TY_ERROR && !bc_strs_have(&*names, &n) {
+                names.push(n);
+                binds.push(tc_info_ty_string(info, ty));
+            }
+            return;
+        }
+    }
+    let seq_pat = pk == TY_VEC || pk == TY_SLICE || pk == TY_ARRAY;
+    let seq_ty = tk == TY_VEC || tk == TY_SLICE || tk == TY_ARRAY;
+    if (seq_pat && seq_ty) || (pk == tk && (pk == TY_REF || pk == TY_BOX || pk == TY_RANGE)) {
+        bc_bind_tparams(info, tc_info_ty_a(info, pat), tc_info_ty_a(info, ty), tps, &mut *names, &mut *binds);
+        return;
+    }
+    if pk != tk || (pk != TY_NAMED && pk != TY_TUPLE && pk != TY_FN) {
+        return;
+    }
+    if pk == TY_NAMED && tc_info_ty_named_name(info, pat) != tc_info_ty_named_name(info, ty) {
+        return;
+    }
+    let mut i = 0;
+    while i < tc_info_ty_nargs(info, pat) && i < tc_info_ty_nargs(info, ty) {
+        bc_bind_tparams(info, tc_info_ty_arg(info, pat, i), tc_info_ty_arg(info, ty, i), tps, &mut *names, &mut *binds);
+        i += 1;
+    }
+    if pk == TY_FN {
+        bc_bind_tparams(info, tc_info_ty_a(info, pat), tc_info_ty_a(info, ty), tps, &mut *names, &mut *binds);
+    }
+}
+
+fn bc_strs_have(list: &Vec<String>, s: &str) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        if list[i] == s {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
 }
 
 fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Vec<i32>, bc: &Vec<i32>, origins: &Vec<i32>, paths: &Vec<i32>, e: i32) -> i32 {
@@ -2515,7 +2887,9 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         }
         let fidx = tc_info_fn(info, &name);
         if fidx >= 0 {
-            return tc_info_fn_ret(info, fidx);
+            // v4.12.3: `id(&x)` with `fn id<T>(x: T) -> T` is a
+            // `&i64`, not a `T`.
+            return bc_call_ret_ty(p, info, vars, scopes, bc, origins, paths, fidx, lst, llen);
         }
         return -1;
     }
@@ -2811,7 +3185,7 @@ fn bc_expr_ty_call(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scopes: &Ve
         // receiver needs the current function's bounds, which
         // `bc_check_call` has but this type query does not).
         let base = ast_a(&p.nodes, callee);
-        let trt = bc_trait_ret_ty(p, info, "", vars, scopes, bc, origins, paths, base, &mname);
+        let trt = bc_trait_ret_ty(p, info, vars, scopes, bc, origins, paths, base, &mname);
         if trt >= 0 {
             return trt;
         }
@@ -3002,6 +3376,167 @@ fn bc_collect_pattern_tys(p: &Program, info: &ProgramInfo, vars: &Vec<i32>, scop
     }
 }
 
+// v4.12.3: a value with origins `os` may have been stored into
+// variable `first` (-1 none) or anything `into` points to: those
+// variables now hold what evaluating the value borrowed, the loans
+// made since `mark`. Mirrors `store_into`.
+fn bc_store_into(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &Vec<i32>, origins: &mut Vec<i32>, first: i32, into: &Vec<i32>, mark: i32, os: &Vec<i32>) {
+    let mut holders: Vec<i32> = Vec::new();
+    if first >= 0 {
+        holders.push(first);
+    }
+    bc_add_roots(&mut holders, into);
+    // A holder that is itself a `&mut` passes the value on to what
+    // it points to.
+    let mut i = 0;
+    while i < holders.len() {
+        let id = holders[i];
+        if bc_contains_mut_ref(info, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) {
+            let own = bc_var_origins(&*vars, &*origins, id);
+            bc_add_roots(&mut holders, &own);
+        }
+        i += 1;
+    }
+    let mut stored: Vec<i32> = Vec::new();
+    let end = bc[BC_LOAN_LEN] * BC_LOAN_STRIDE;
+    let mut at = 0;
+    while at < end {
+        if loans[at + BC_LOAN_BORN] >= mark && (loans[at + BC_LOAN_BKIND] != BC_BORROWER_VAR || bc_list_has(&holders, loans[at + BC_LOAN_BVAR])) {
+            let mut s = 0;
+            while s < BC_LOAN_STRIDE {
+                stored.push(loans[at + s]);
+                s += 1;
+            }
+        }
+        at += BC_LOAN_STRIDE;
+    }
+    let mut k = 0;
+    while k < holders.len() {
+        let id = holders[k];
+        k += 1;
+        let ty = vars[id * BC_VAR_STRIDE + BC_VAR_TY];
+        if ty < 0 || !tc_info_ty_contains_ref(info, ty) {
+            continue;
+        }
+        let depth = vars[id * BC_VAR_STRIDE + BC_VAR_DEPTH];
+        // Behind a `&mut` parameter: the caller keeps it.
+        let outside = depth == 1 && bc_contains_mut_ref(info, ty);
+        bc_check_origins_store(p, &mut *bc, &mut *em, &*vars, os, depth);
+        if bc[BC_OK] == 0 {
+            return;
+        }
+        let mut own = bc_var_origins(&*vars, &*origins, id);
+        let mut o = 0;
+        while o < os.len() {
+            if outside && os[o] == BC_ORG_LOCAL && bc_owned_by_fn(info, &*vars, paths, os[o + 1], os[o + 2], os[o + 3]) {
+                let name = bc_var_name(p, &*vars, os[o + 1]);
+                let msg = format!("borrowed value `{}` does not live long enough", name);
+                bc_fail_cur(p, &mut *bc, &mut *em, msg);
+                return;
+            }
+            if os[o] != BC_ORG_LOCAL || os[o + 1] != id {
+                let mut one: Vec<i32> = Vec::new();
+                one.push(os[o]);
+                one.push(os[o + 1]);
+                one.push(os[o + 2]);
+                one.push(os[o + 3]);
+                bc_union_origins_into(&mut own, paths, &one);
+            }
+            o += BC_ORIGIN_STRIDE;
+        }
+        bc_set_var_borrow(&mut *vars, &mut *origins, id, &own);
+        let mut bkind = BC_BORROWER_VAR;
+        let mut bvar = id;
+        if outside {
+            bkind = BC_BORROWER_ESCAPED;
+            bvar = bc_dest_to_bvar(BC_DEST_ESCAPED);
+        }
+        let mut l = 0;
+        while l < stored.len() {
+            if stored[l + BC_LOAN_ROOT] != id {
+                bc_loan_lend(&mut *loans, &mut *bc, paths, &stored, l, bkind, bvar);
+            }
+            l += BC_LOAN_STRIDE;
+        }
+    }
+}
+
+// Add the variables the origins `os` name to `list`.
+fn bc_add_roots(list: &mut Vec<i32>, os: &Vec<i32>) {
+    let mut i = 0;
+    while i < os.len() {
+        if os[i] == BC_ORG_LOCAL && !bc_list_has(&*list, os[i + 1]) {
+            list.push(os[i + 1]);
+        }
+        i += BC_ORIGIN_STRIDE;
+    }
+}
+
+// v4.12.3: a call may store one argument through another:
+// `put(&mut v, &x)`. Every `&mut` argument whose referent can hold
+// a reference takes the borrows of all the others.
+fn bc_store_args(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, args_start: i32, args_len: i32, mark: i32) {
+    if args_len < 2 || bc[BC_MODE] != BC_CHECK {
+        return;
+    }
+    let mut tys: Vec<i32> = Vec::new();
+    let mut a = 0;
+    while a < args_len {
+        tys.push(bc_expr_ty(p, info, &*vars, &*scopes, &*bc, &*origins, &*paths, p.children[args_start + a]));
+        a += 1;
+    }
+    let mut i = 0;
+    while i < args_len {
+        if tys[i] >= 0 && tc_info_ty_kind(info, tys[i]) == TY_REF && tc_info_ty_b(info, tys[i]) == 1 && tc_info_ty_contains_ref(info, tc_info_ty_a(info, tys[i])) {
+            let mut os: Vec<i32> = Vec::new();
+            let mut any = false;
+            let mut j = 0;
+            while j < args_len {
+                if j != i && tys[j] >= 0 && tc_info_ty_contains_ref(info, tys[j]) {
+                    any = true;
+                    let sub = bc_expr_borrow_of(p, info, &*vars, &*scopes, &*bc, &*origins, &mut *paths, p.children[args_start + j]);
+                    bc_union_origins_into(&mut os, &*paths, &sub);
+                }
+                j += 1;
+            }
+            if any {
+                let arg = p.children[args_start + i];
+                let into = bc_expr_borrow_of(p, info, &*vars, &*scopes, &*bc, &*origins, &mut *paths, arg);
+                let first = bc_base_var(p, &*scopes, &*bc, arg);
+                bc_store_into(p, info, &mut *bc, &mut *em, &mut *vars, &mut *loans, &*paths, &mut *origins, first, &into, mark, &os);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+// The same for `v.push(&x)` and for a `&mut self` method: the
+// receiver takes the borrows of the arguments.
+fn bc_store_method_args(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, base: i32, args_start: i32, args_len: i32, mark: i32) {
+    let mut os: Vec<i32> = Vec::new();
+    let mut any = false;
+    let mut i = 0;
+    while i < args_len {
+        let arg = p.children[args_start + i];
+        if tc_info_ty_contains_ref(info, bc_expr_ty(p, info, &*vars, &*scopes, &*bc, &*origins, &*paths, arg)) {
+            any = true;
+        }
+        let sub = bc_expr_borrow_of(p, info, &*vars, &*scopes, &*bc, &*origins, &mut *paths, arg);
+        bc_union_origins_into(&mut os, &*paths, &sub);
+        i += 1;
+    }
+    if !any {
+        return;
+    }
+    let res = bc_resolve_place(p, info, &*vars, &*scopes, &*bc, &*origins, &*paths, base);
+    let into = bc_res_origins(&mut *paths, &res);
+    let first = bc_base_var(p, &*scopes, &*bc, base);
+    bc_store_into(p, info, &mut *bc, &mut *em, &mut *vars, &mut *loans, &*paths, &mut *origins, first, &into, mark, &os);
+}
+
 // Declare the variables a pattern binds. `src_origins` are
 // the borrow origins of the scrutinee's value (a binding takes
 // part of it, so it conservatively inherits all of them).
@@ -3059,7 +3594,7 @@ fn bc_bind_pattern(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, fname: &s
 // Start-of-statement bookkeeping: a fresh sequence number,
 // the current line/col, the statement's scope depth, and
 // dropping loans whose holder is no longer live.
-fn bc_stmt_preamble(p: &Program, bc: &mut Vec<i32>, loans: &mut Vec<i32>, live: &mut Vec<i32>, stmt: i32) {
+fn bc_stmt_preamble(p: &Program, bc: &mut Vec<i32>, loans: &mut Vec<i32>, vars: &Vec<i32>, live: &mut Vec<i32>, loopused: &Vec<i32>, stmt: i32) {
     bc[BC_SEQ] = bc[BC_SEQ] + 1;
     let kind = ast_kind(&p.nodes, stmt);
     if kind != AST_STMT_BREAK && kind != AST_STMT_CONTINUE {
@@ -3067,7 +3602,7 @@ fn bc_stmt_preamble(p: &Program, bc: &mut Vec<i32>, loans: &mut Vec<i32>, live: 
         bc[BC_CUR_COL] = ast_col(&p.nodes, stmt);
     }
     bc[BC_STMT_DEPTH] = bc[BC_DEPTH];
-    bc_kill_dead_loans(&mut *bc, &mut *loans, &*live);
+    bc_kill_dead_loans(&mut *bc, &mut *loans, vars, &*live, loopused);
 }
 
 // Pop the innermost scope. A loan whose borrowed place dies
@@ -3173,7 +3708,7 @@ fn bc_check_block_stmts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: 
         if i + 1 == len && value_ctx >= 0 {
             if ast_kind(&p.nodes, stmt) == AST_STMT_EXPR && ast_ch(&p.nodes, stmt) == 0 {
                 let e = ast_a(&p.nodes, stmt);
-                bc_stmt_preamble(p, &mut *bc, &mut *loans, &mut *live,  stmt);
+                bc_stmt_preamble(p, &mut *bc, &mut *loans, &*vars, &mut *live, &*loopused, stmt);
                 if dest < 0 {
                     // It escapes into a transient/escaped position:
                     // no borrow of a block-local may escape.
@@ -3194,7 +3729,7 @@ fn bc_check_block_stmts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: 
 }
 
 fn bc_check_stmt(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, stmt: i32) {
-    bc_stmt_preamble(p, &mut *bc, &mut *loans, &mut *live,  stmt);
+    bc_stmt_preamble(p, &mut *bc, &mut *loans, &*vars, &mut *live, &*loopused, stmt);
     if bc[BC_OK] == 0 {
         return;
     }
@@ -3258,9 +3793,28 @@ fn bc_check_stmt(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 bc_set_var_borrow(&mut *vars, &mut *origins,  ids[k],  &vorigins);
                 k += 1;
             }
-            bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  value,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+            // v4.12.3: the names that can hold a borrow (or a lock)
+            // take the value's loans.
+            let mut refs: Vec<i32> = Vec::new();
+            let mut r = 0;
+            while r < llen {
+                if bc_carries_borrow(info, &*bc, vars[ids[r] * BC_VAR_STRIDE + BC_VAR_TY]) {
+                    refs.push(ids[r]);
+                }
+                r += 1;
+            }
+            let mut dest = BC_DEST_TRANSIENT;
+            if refs.len() > 0 {
+                dest = refs[0];
+            }
+            bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, value, BC_CTX_MOVE, dest);
             if bc[BC_OK] == 0 {
                 return;
+            }
+            let mut q = 1;
+            while q < refs.len() {
+                bc_transfer_loans(&mut *loans, &mut *bc, refs[0], refs[q], true);
+                q += 1;
             }
         }
         let mut m = 0;
@@ -3279,9 +3833,19 @@ fn bc_check_stmt(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
             bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  e,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
         }
+        bc[BC_DIVERGED] = 1;
         return;
     }
     if kind == AST_STMT_BREAK || kind == AST_STMT_CONTINUE {
+        if bc[BC_DIVERGED] == 0 && bc[BC_EXITS] > 0 {
+            let st = bc_flow_state(&*bc, &*vars, &*loans);
+            let mut left = 0;
+            if kind == AST_STMT_CONTINUE {
+                left = 1;
+            }
+            bc_flow_push(&mut *loopused, left, &st);
+        }
+        bc[BC_DIVERGED] = 1;
         return;
     }
     if kind == AST_STMT_EXPR {
@@ -3302,26 +3866,80 @@ fn bc_check_stmt(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
 
 fn bc_check_assign(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, target: i32, op: i32, value: i32) {
     if op == AST_ASSIGN {
-        let dest = bc_check_assign_target(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  target,  true);
+        // The loans the target held are kept after `BC_NSLOTS` while
+        // the value is computed: `x = f(x)` reads them.
+        let kept = bc.len();
+        let dest = bc_check_assign_target(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, target, true);
         if bc[BC_OK] == 0 {
             return;
         }
-        bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  value,  BC_CTX_MOVE,  dest);
+        let mark = bc[BC_NEXT_LOAN] + 0;
+        bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, value, BC_CTX_MOVE, dest);
         if bc[BC_OK] == 0 {
             return;
         }
-        let vorigins = bc_expr_borrow_of(p,  info, &*vars, &*scopes, &*bc, &*origins, &mut *paths,  value);
-        bc_finish_assign(p,  info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *origins, &*paths,  target,  &vorigins);
+        bc.truncate(kept);
+        let ident = ast_kind(&p.nodes, target) == AST_EXPR_IDENT;
+        if ident {
+            let id = bc_lookup_var(p, &*scopes, &*bc, ast_text(&p.nodes, target));
+            if id >= 0 {
+                if bc_holds_guard(info, &*bc, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) {
+                    bc_kill_loans_of(&mut *loans, &mut *bc, id, mark);
+                }
+                bc_check_replace(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths, &*live, &*loopused, id);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+            }
+        }
+        let vorigins = bc_expr_borrow_of(p, info, &*vars, &*scopes, &*bc, &*origins, &mut *paths, value);
+        bc_finish_assign(p, info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *origins, &*paths, target, &vorigins);
+        if bc[BC_OK] == 0 || ident {
+            return;
+        }
+        if tc_info_ty_contains_ref(info, bc_expr_ty(p, info, &*vars, &*scopes, &*bc, &*origins, &*paths, target)) {
+            let first = bc_base_var(p, &*scopes, &*bc, target);
+            let none: Vec<i32> = Vec::new();
+            bc_store_into(p, info, &mut *bc, &mut *em, &mut *vars, &mut *loans, &*paths, &mut *origins, first, &none, mark, &vorigins);
+        }
         return;
     }
     // Compound assignment reads the target's old value and
     // writes it back in place: no loan is ended, and the RHS is
     // only read.
-    let _dest = bc_check_assign_target(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  target,  false);
+    let _dest = bc_check_assign_target(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, target, false);
     if bc[BC_OK] == 0 {
         return;
     }
-    bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  value,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+    bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, value, BC_CTX_READ, BC_DEST_TRANSIENT);
+}
+
+// v4.12.3: variable `id` is replaced as a whole: nothing used
+// later may still point into it.
+fn bc_check_replace(p: &Program, bc: &mut Vec<i32>, em: &mut Vec<String>, vars: &Vec<i32>, loans: &Vec<i32>, paths: &Vec<i32>, live: &Vec<i32>, loopused: &Vec<i32>, id: i32) {
+    let after = bc[BC_SEQ] + 1;
+    let empty: Vec<i32> = Vec::new();
+    let end = bc[BC_LOAN_LEN] * BC_LOAN_STRIDE;
+    let mut at = 0;
+    while at < end {
+        if loans[at + BC_LOAN_ROOT] == id && bc_overlap_steps(paths, loans[at + BC_LOAN_PSTART], loans[at + BC_LOAN_PLEN], &empty, 0, 0) {
+            let bkind = loans[at + BC_LOAN_BKIND];
+            let bvar = loans[at + BC_LOAN_BVAR];
+            let mut held = true;
+            if bkind == BC_BORROWER_VAR {
+                held = bvar != id && bc_is_live(&*bc, vars, live, loopused, bvar, after);
+            } else if bkind == BC_BORROWER_TRANSIENT {
+                held = loans[at + BC_LOAN_BORN] < bc[BC_LOAN_FLOOR];
+            }
+            if held {
+                let name = bc_var_name(p, vars, id);
+                let msg = format!("cannot assign to `{}` because it is borrowed", name);
+                bc_fail_cur(p, &mut *bc, &mut *em, msg);
+                return;
+            }
+        }
+        at += BC_LOAN_STRIDE;
+    }
 }
 
 // Check an assignment target place. `replacing` is true for
@@ -3337,33 +3955,38 @@ fn bc_check_assign_target(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em
             return BC_DEST_TRANSIENT;
         }
         bc_record_use(&mut *bc, &mut *live, &mut *loopused,  id);
+        if replacing {
+            // Whether the old value is still borrowed is decided
+            // once the new one is computed (`bc_check_replace`). A
+            // lock is held until then.
+            if !bc_holds_guard(info, &*bc, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) {
+                bc_loans_held_by(&*loans, 0, bc[BC_LOAN_LEN] * BC_LOAN_STRIDE, id, &mut *bc);
+                let now = bc[BC_NEXT_LOAN] + 0;
+                bc_kill_loans_of(&mut *loans, &mut *bc, id, now);
+            }
+            return id;
+        }
         let mut l = 0;
         while l < bc[BC_LOAN_LEN] {
-            let lroot = loans[l * BC_LOAN_STRIDE + BC_LOAN_ROOT];
-            if lroot == id {
+            if loans[l * BC_LOAN_STRIDE + BC_LOAN_ROOT] == id {
                 let lpstart = loans[l * BC_LOAN_STRIDE + BC_LOAN_PSTART];
                 let lplen = loans[l * BC_LOAN_STRIDE + BC_LOAN_PLEN];
                 let empty: Vec<i32> = Vec::new();
-                if bc_overlap_steps(&*paths,  lpstart,  lplen,  &empty,  0,  0) {
-                    let name = bc_var_name(p, &*vars,  id);
+                if bc_overlap_steps(&*paths, lpstart, lplen, &empty, 0, 0) {
+                    let name = bc_var_name(p, &*vars, id);
                     let msg = format!("cannot assign to `{}` because it is borrowed", name);
-                    bc_fail_cur(p, &mut *bc, &mut *em,  msg);
+                    bc_fail_cur(p, &mut *bc, &mut *em, msg);
                     return BC_DEST_TRANSIENT;
                 }
             }
             l += 1;
         }
-        if !replacing {
-            if vars[id * BC_VAR_STRIDE + BC_VAR_MOVED] == 1 {
-                let name = bc_var_name(p, &*vars,  id);
-                let mline = vars[id * BC_VAR_STRIDE + BC_VAR_MOVED_LINE];
-                let msg = format!("use of moved value `{}` (moved at line {})", name, mline);
-                bc_fail_cur(p, &mut *bc, &mut *em,  msg);
-                return BC_DEST_TRANSIENT;
-            }
-        }
-        if replacing {
-            bc_kill_loans_of(&mut *loans, &mut *bc,  id);
+        if vars[id * BC_VAR_STRIDE + BC_VAR_MOVED] == 1 {
+            let name = bc_var_name(p, &*vars, id);
+            let mline = vars[id * BC_VAR_STRIDE + BC_VAR_MOVED_LINE];
+            let msg = format!("use of moved value `{}` (moved at line {})", name, mline);
+            bc_fail_cur(p, &mut *bc, &mut *em, msg);
+            return BC_DEST_TRANSIENT;
         }
         return id;
     }
@@ -3648,59 +4271,394 @@ fn bc_walk_place_parts(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &
     bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  e,  BC_CTX_READ,  BC_DEST_TRANSIENT);
 }
 
-// v1.1 (DOGFOOD item 1): flow-sensitive moves. A moved-state
-// snapshot is a flat `Vec<i32>` of triples `(var id, moved,
-// moved line)` for every variable declared so far. `If` and
-// `Match` check each branch from the pre-branch state and join
-// afterwards: a variable counts as moved when it was moved
-// before or in any branch (maybe-moved counts as moved, like
-// Rust). Loans are not snapshotted (Rust does not either).
-fn bc_snapshot_moved(vars: &Vec<i32>, bc: &Vec<i32>) -> Vec<i32> {
-    let mut snap: Vec<i32> = Vec::new();
+// v4.12.3: the flow state is what one path through the function
+// knows at one point: for every variable whether it was moved,
+// where, and what it may point to; and the active loans. As a flat
+// `Vec<i32>`:
+//   [number of variables,
+//    (moved, moved line, origins start, origins length)...,
+//    loans (stride `BC_LOAN_STRIDE`)...]
+// `if` and `match` check every branch from the state before and
+// then unite what the branches ended with; a loop body is checked
+// again until its start sees everything its end can bring back.
+// Mirrors `FlowState` in `src/borrowck.rs`.
+const BC_FLOW_STRIDE: i32 = 4;
+
+// How often a loop body is checked at most.
+const BC_MAX_LOOP_ROUNDS: i32 = 10;
+
+fn bc_flow_state(bc: &Vec<i32>, vars: &Vec<i32>, loans: &Vec<i32>) -> Vec<i32> {
+    let mut st: Vec<i32> = Vec::new();
+    let n = bc[BC_NEXT_VAR];
+    st.push(n);
     let mut id = 0;
-    while id < bc[BC_NEXT_VAR] {
-        snap.push(id);
-        snap.push(vars[id * BC_VAR_STRIDE + BC_VAR_MOVED]);
-        snap.push(vars[id * BC_VAR_STRIDE + BC_VAR_MOVED_LINE]);
+    while id < n {
+        let v = id * BC_VAR_STRIDE;
+        st.push(vars[v + BC_VAR_MOVED]);
+        st.push(vars[v + BC_VAR_MOVED_LINE]);
+        st.push(vars[v + BC_VAR_BSTART]);
+        st.push(vars[v + BC_VAR_BLEN]);
         id += 1;
     }
-    return snap;
+    let end = bc[BC_LOAN_LEN] * BC_LOAN_STRIDE;
+    let mut i = 0;
+    while i < end {
+        st.push(loans[i]);
+        i += 1;
+    }
+    return st;
 }
 
-fn bc_snapshot_copy(snap: &Vec<i32>) -> Vec<i32> {
+fn bc_set_flow_state(bc: &mut Vec<i32>, vars: &mut Vec<i32>, loans: &mut Vec<i32>, st: &Vec<i32>) {
+    let n = st[0];
+    let mut id = 0;
+    while id < n {
+        let v = id * BC_VAR_STRIDE;
+        let s = 1 + id * BC_FLOW_STRIDE;
+        vars[v + BC_VAR_MOVED] = st[s];
+        vars[v + BC_VAR_MOVED_LINE] = st[s + 1];
+        vars[v + BC_VAR_BSTART] = st[s + 2];
+        vars[v + BC_VAR_BLEN] = st[s + 3];
+        id += 1;
+    }
+    let from = 1 + n * BC_FLOW_STRIDE;
+    let mut i = 0;
+    while from + i < st.len() {
+        if i < loans.len() {
+            loans[i] = st[from + i];
+        } else {
+            loans.push(st[from + i]);
+        }
+        i += 1;
+    }
+    bc[BC_LOAN_LEN] = i / BC_LOAN_STRIDE;
+}
+
+// Append `[tag, length, state...]` to `list`.
+fn bc_flow_push(list: &mut Vec<i32>, tag: i32, st: &Vec<i32>) {
+    list.push(tag);
+    list.push(st.len());
+    let mut i = 0;
+    while i < st.len() {
+        list.push(st[i]);
+        i += 1;
+    }
+}
+
+// The variables of `st`, none of them moved or borrowing.
+fn bc_flow_vars(st: &Vec<i32>) -> Vec<i32> {
     let mut out: Vec<i32> = Vec::new();
-    let mut j = 0;
-    while j < snap.len() {
-        out.push(snap[j]);
-        j += 1;
+    out.push(st[0]);
+    let mut id = 0;
+    while id < st[0] {
+        out.push(0);
+        out.push(0);
+        out.push(-1);
+        out.push(0);
+        id += 1;
     }
     return out;
 }
 
-fn bc_restore_moved(vars: &mut Vec<i32>, snap: &Vec<i32>) {
+fn bc_flow_open(bc: &Vec<i32>, vars: &Vec<i32>, id: i32) -> bool {
+    return vars[id * BC_VAR_STRIDE + BC_VAR_DEPTH] <= bc[BC_DEPTH];
+}
+
+// Add what the state at `from[at..at + len]` knows to `into`
+// (`moves_only`: only which variables it moved). Variables whose
+// scope is closed are left out. Returns whether `into` learned
+// something that outlives a statement.
+fn bc_unite_flow(bc: &Vec<i32>, vars: &Vec<i32>, origins: &mut Vec<i32>, paths: &Vec<i32>, into: &mut Vec<i32>, from: &Vec<i32>, at: i32, len: i32, moves_only: bool) -> bool {
+    let mut grew = false;
+    if !moves_only {
+        let start = 1 + into[0] * BC_FLOW_STRIDE;
+        let mut l = at + 1 + from[at] * BC_FLOW_STRIDE;
+        while l + BC_LOAN_STRIDE <= at + len {
+            let bkind = from[l + BC_LOAN_BKIND];
+            let open = bc_flow_open(bc, vars, from[l + BC_LOAN_ROOT]) && (bkind != BC_BORROWER_VAR || bc_flow_open(bc, vars, from[l + BC_LOAN_BVAR]));
+            if open && !bc_loan_in(paths, &*into, start, into.len(), from, l) {
+                if bkind != BC_BORROWER_TRANSIENT {
+                    grew = true;
+                }
+                let mut s = 0;
+                while s < BC_LOAN_STRIDE {
+                    into.push(from[l + s]);
+                    s += 1;
+                }
+            }
+            l += BC_LOAN_STRIDE;
+        }
+    }
+    let mut id = 0;
+    while id < into[0] && id < from[at] {
+        let d = 1 + id * BC_FLOW_STRIDE;
+        let s = at + d;
+        id += 1;
+        if !bc_flow_open(bc, vars, id - 1) {
+            continue;
+        }
+        if from[s] == 1 && (into[d] == 0 || from[s + 1] < into[d + 1]) {
+            if into[d] == 0 {
+                grew = true;
+            }
+            into[d] = 1;
+            into[d + 1] = from[s + 1];
+        }
+        if moves_only || from[s + 3] == 0 || (from[s + 2] == into[d + 2] && from[s + 3] == into[d + 3]) {
+            continue;
+        }
+        if into[d + 3] == 0 {
+            into[d + 2] = from[s + 2];
+            into[d + 3] = from[s + 3];
+            grew = true;
+        } else if bc_unite_origins(&mut *origins, paths, &mut *into, d + 2, from[s + 2], from[s + 3]) {
+            grew = true;
+        }
+    }
+    return grew;
+}
+
+// Add the `n` origins from `start` on to the run described by
+// `into[at..at + 2]`; a longer run is written anew.
+fn bc_unite_origins(origins: &mut Vec<i32>, paths: &Vec<i32>, into: &mut Vec<i32>, at: i32, start: i32, n: i32) -> bool {
+    let mut run: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < into[at + 1] * BC_ORIGIN_STRIDE {
+        run.push(origins[into[at] * BC_ORIGIN_STRIDE + i]);
+        i += 1;
+    }
+    let had = run.len();
     let mut j = 0;
-    while j < snap.len() {
-        let id = snap[j];
-        vars[id * BC_VAR_STRIDE + BC_VAR_MOVED] = snap[j + 1];
-        vars[id * BC_VAR_STRIDE + BC_VAR_MOVED_LINE] = snap[j + 2];
-        j += 3;
+    while j < n {
+        let mut one: Vec<i32> = Vec::new();
+        one.push(origins[(start + j) * BC_ORIGIN_STRIDE + 0]);
+        one.push(origins[(start + j) * BC_ORIGIN_STRIDE + 1]);
+        one.push(origins[(start + j) * BC_ORIGIN_STRIDE + 2]);
+        one.push(origins[(start + j) * BC_ORIGIN_STRIDE + 3]);
+        bc_union_origins_into(&mut run, paths, &one);
+        j += 1;
+    }
+    if run.len() == had {
+        return false;
+    }
+    into[at] = origins.len() / BC_ORIGIN_STRIDE;
+    into[at + 1] = run.len() / BC_ORIGIN_STRIDE;
+    let mut k = 0;
+    while k < run.len() {
+        origins.push(run[k]);
+        k += 1;
+    }
+    return true;
+}
+
+// Go on after an `if` or `match`: `outs` holds how each branch
+// ended (`bc_flow_push`, tagged 1 when it left by `return`, `break`
+// or `continue`). A branch that left brings no borrows along, but
+// what it moved still counts as moved. A variable moved before and
+// assigned again in every branch is live again.
+fn bc_join_flow(bc: &mut Vec<i32>, vars: &mut Vec<i32>, loans: &mut Vec<i32>, origins: &mut Vec<i32>, paths: &Vec<i32>, before: &Vec<i32>, outs: &Vec<i32>) {
+    let mut all_left = 1;
+    let mut i = 0;
+    while i < outs.len() {
+        if outs[i] == 0 {
+            all_left = 0;
+        }
+        i += 2 + outs[i + 1];
+    }
+    let mut joined = bc_flow_vars(before);
+    let mut j = 0;
+    while j < outs.len() {
+        let moves_only = outs[j] == 1 && all_left == 0;
+        let _grew = bc_unite_flow(&*bc, &*vars, &mut *origins, paths, &mut joined, outs, j + 2, outs[j + 1], moves_only);
+        j += 2 + outs[j + 1];
+    }
+    bc_set_flow_state(&mut *bc, &mut *vars, &mut *loans, &joined);
+    bc[BC_DIVERGED] = all_left;
+}
+
+// A `&[T]` moved in a loop may be used again in the next round (a
+// slice of a slice is how a buffer is walked): un-move, in the
+// state at `st[at..]`, those that were not moved in `head`, and
+// remember them in `moves` as `(variable, line)`.
+fn bc_forgive_slices(info: &ProgramInfo, vars: &Vec<i32>, head: &Vec<i32>, st: &mut Vec<i32>, at: i32, moves: &mut Vec<i32>) {
+    let mut id = 0;
+    while id < head[0] && id < st[at] {
+        let s = 1 + id * BC_FLOW_STRIDE;
+        if st[at + s] == 1 && head[s] == 0 {
+            let ty = vars[id * BC_VAR_STRIDE + BC_VAR_TY];
+            if ty >= 0 && tc_info_ty_kind(info, ty) == TY_REF && tc_info_ty_b(info, ty) == 0 && tc_info_ty_kind(info, tc_info_ty_a(info, ty)) == TY_SLICE {
+                let mut known = false;
+                let mut m = 0;
+                while m < moves.len() {
+                    if moves[m] == id {
+                        known = true;
+                    }
+                    m += 2;
+                }
+                if !known {
+                    moves.push(id);
+                    moves.push(st[at + s + 1]);
+                }
+                st[at + s] = 0;
+            }
+        }
+        id += 1;
     }
 }
 
-// `acc = acc OR branch`, keeping the earliest move line for
-// each variable. `branch` must cover at least the ids in `acc`.
-fn bc_join_moved_into(acc: &mut Vec<i32>, branch: &Vec<i32>) {
-    let mut j = 0;
-    while j < acc.len() {
-        if acc[j + 1] == 0 && branch[j + 1] == 1 {
-            acc[j + 1] = 1;
-            acc[j + 2] = branch[j + 2];
+// Check a loop's condition (-1 none) and body until the state at
+// its start holds everything that can come back to it. `endless` is
+// a plain `loop`, left only by `break`.
+fn bc_check_loop_body(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, cond: i32, start: i32, len: i32, endless: bool) {
+    let outer_left = bc[BC_DIVERGED] + 0;
+    let outer_exits = bc[BC_EXITS] + 0;
+    let seq = bc[BC_SEQ] + 0;
+    let next_var = bc[BC_NEXT_VAR] + 0;
+    let next_loop = bc[BC_NEXT_LOOP] + 0;
+    let ordinal = bc[BC_ORDINAL] + 0;
+    let mut slice_moves: Vec<i32> = Vec::new();
+    let mut head = bc_flow_state(&*bc, &*vars, &*loans);
+    let mut rounds = 0;
+    let mut again = true;
+    while again {
+        again = false;
+        bc[BC_DIVERGED] = 0;
+        let exits = loopused.len();
+        bc[BC_EXITS] = exits;
+        if cond >= 0 {
+            let mark = bc[BC_NEXT_LOAN] + 0;
+            bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, cond, BC_CTX_READ, BC_DEST_TRANSIENT);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            // The condition is a finished value: its borrows end.
+            let _cond_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
         }
-        j += 3;
+        bc_check_block(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, start, len, BC_DEST_TRANSIENT, -1, BC_ESC_BLOCK_TAIL);
+        if bc[BC_OK] == 0 {
+            return;
+        }
+        bc[BC_EXITS] = outer_exits;
+        let mut next: Vec<i32> = Vec::new();
+        let mut c = 0;
+        while c < head.len() {
+            next.push(head[c]);
+            c += 1;
+        }
+        let mut grew = false;
+        if bc[BC_DIVERGED] == 0 {
+            let mut end = bc_flow_state(&*bc, &*vars, &*loans);
+            bc_forgive_slices(info, &*vars, &head, &mut end, 0, &mut slice_moves);
+            grew = bc_unite_flow(&*bc, &*vars, &mut *origins, &*paths, &mut next, &end, 0, end.len(), false);
+        }
+        let mut breaks = 0;
+        let mut x = exits;
+        while x < loopused.len() {
+            if loopused[x] == 1 {
+                bc_forgive_slices(info, &*vars, &head, &mut *loopused, x + 2, &mut slice_moves);
+                if bc_unite_flow(&*bc, &*vars, &mut *origins, &*paths, &mut next, &*loopused, x + 2, loopused[x + 1], false) {
+                    grew = true;
+                }
+            } else {
+                breaks += 1;
+            }
+            x += 2 + loopused[x + 1];
+        }
+        rounds += 1;
+        if grew && rounds < BC_MAX_LOOP_ROUNDS {
+            bc_set_flow_state(&mut *bc, &mut *vars, &mut *loans, &next);
+            head = next;
+            bc[BC_SEQ] = seq;
+            bc[BC_NEXT_VAR] = next_var;
+            bc[BC_NEXT_LOOP] = next_loop;
+            bc[BC_ORDINAL] = ordinal;
+            again = true;
+        } else {
+            if endless && breaks > 0 {
+                next = bc_flow_vars(&head);
+            }
+            let mut y = exits;
+            while y < loopused.len() {
+                if loopused[y] == 0 {
+                    let _grew = bc_unite_flow(&*bc, &*vars, &mut *origins, &*paths, &mut next, &*loopused, y + 2, loopused[y + 1], false);
+                }
+                y += 2 + loopused[y + 1];
+            }
+            let mut m = 0;
+            while m < slice_moves.len() {
+                let s = 1 + slice_moves[m] * BC_FLOW_STRIDE;
+                if next[s] == 0 {
+                    next[s] = 1;
+                    next[s + 1] = slice_moves[m + 1];
+                }
+                m += 2;
+            }
+            bc_set_flow_state(&mut *bc, &mut *vars, &mut *loans, &next);
+        }
+        loopused.truncate(exits);
+    }
+    bc[BC_DIVERGED] = outer_left;
+}
+
+// v4.12.3: the names a `match` arm binds hold what the scrutinee
+// holds: the loans of the variable it is read out of (`from`, -1
+// none) and the ones made computing it.
+fn bc_lend_to_bindings(info: &ProgramInfo, bc: &mut Vec<i32>, vars: &Vec<i32>, scopes: &Vec<i32>, loans: &mut Vec<i32>, from: i32, scrut: &Vec<i32>) {
+    let mut i = 0;
+    while i < bc[BC_SCOPE_LEN] {
+        let id = scopes[i * BC_SCOPE_STRIDE + 1];
+        if scopes[i * BC_SCOPE_STRIDE + 2] == bc[BC_DEPTH] && bc_carries_borrow(info, &*bc, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) {
+            if from >= 0 {
+                bc_transfer_loans(&mut *loans, &mut *bc, from, id, true);
+            }
+            let mut held: Vec<i32> = Vec::new();
+            let mut j = 0;
+            while j < scrut.len() {
+                held.push(scrut[j]);
+                j += 1;
+            }
+            let mut l = 0;
+            while l < held.len() {
+                held[l + BC_LOAN_BKIND] = BC_BORROWER_VAR;
+                held[l + BC_LOAN_BVAR] = id;
+                l += BC_LOAN_STRIDE;
+            }
+            bc_loans_extend(&mut *bc, &mut *loans, &held);
+        }
+        i += 1;
     }
 }
 
 fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, e: i32, ctx: i32, dest: i32) {
+    if bc[BC_OK] == 0 {
+        return;
+    }
+    // v4.12.3: a value read out of something else may be a
+    // reference it holds, so what it is stored into holds the same
+    // loans: `let r = v[0]`, `let r = id(&x)`.
+    let kind = ast_kind(&p.nodes, e);
+    let mut derived = kind == AST_EXPR_CALL || kind == AST_EXPR_INDEX || kind == AST_EXPR_FIELD || kind == AST_EXPR_TRY || kind == AST_EXPR_AWAIT;
+    if kind == AST_EXPR_UNARY && ast_i0(&p.nodes, e) == AST_UN_DEREF {
+        derived = true;
+    }
+    if derived && ctx != BC_CTX_READ {
+        derived = bc_carries_borrow(info, &*bc, bc_expr_ty(p, info, &*vars, &*scopes, &*bc, &*origins, &*paths, e));
+    } else {
+        derived = false;
+    }
+    let mark = bc[BC_NEXT_LOAN] + 0;
+    bc_check_expr_inner(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, e, ctx, dest);
+    if !derived || bc[BC_OK] == 0 {
+        return;
+    }
+    let from = bc_base_var(p, &*scopes, &*bc, e);
+    if from >= 0 && dest != from {
+        bc_transfer_loans(&mut *loans, &mut *bc, from, dest, true);
+    }
+    bc_adopt(&mut *loans, &mut *bc, &*paths, mark, dest);
+}
+
+fn bc_check_expr_inner(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, e: i32, ctx: i32, dest: i32) {
     if bc[BC_OK] == 0 {
         return;
     }
@@ -3755,7 +4713,7 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         let callee = ast_a(&p.nodes, e);
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
-        bc_check_call(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  callee,  lst,  llen,  dest);
+        bc_check_call(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, e, callee,  lst,  llen,  dest);
         return;
     }
     if kind == AST_EXPR_INDEX {
@@ -3785,65 +4743,46 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
     }
     if kind == AST_EXPR_IF {
         let cond = ast_a(&p.nodes, e);
-        let mark = bc[BC_NEXT_LOAN];
-        bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  cond,  BC_CTX_READ,  BC_DEST_TRANSIENT);
+        let mark = bc[BC_NEXT_LOAN] + 0;
+        bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, cond, BC_CTX_READ, BC_DEST_TRANSIENT);
         if bc[BC_OK] == 0 {
             return;
         }
         // The condition is a finished value: its borrows end.
         let _cond_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
+        let mut value_ctx = ctx;
+        let mut value_dest = dest;
+        if ctx == BC_CTX_DROP {
+            value_ctx = -1;
+            value_dest = BC_DEST_TRANSIENT;
+        }
+        let outer_left = bc[BC_DIVERGED] + 0;
+        let before = bc_flow_state(&*bc, &*vars, &*loans);
+        let mut outs: Vec<i32> = Vec::new();
+        bc[BC_DIVERGED] = 0;
         let lst = ast_lst(&p.nodes, e);
         let llen = ast_llen(&p.nodes, e);
-        // v1.1 (DOGFOOD item 1): flow-sensitive moves — each
-        // branch starts from the pre-`if` moved-state, and after
-        // the `if` a variable counts as moved when it was moved
-        // before or in any branch.
-        let before = bc_snapshot_moved(&*vars, &*bc);
-        let mut acc = bc_snapshot_copy(&before);
-        if ctx == BC_CTX_DROP {
-            bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  BC_DEST_TRANSIENT,  -1,  BC_ESC_BLOCK_TAIL);
-            if bc[BC_OK] == 0 {
-                return;
-            }
-            let then_snap = bc_snapshot_moved(&*vars, &*bc);
-            bc_join_moved_into(&mut acc, &then_snap);
-            bc_restore_moved(&mut *vars, &before);
-            // Only one branch runs: the `else` branch does not see
-            // the loans of the other one.
-            let then_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
-            let els = ast_b(&p.nodes, e);
-            if els >= 0 {
-                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  els,  BC_CTX_DROP,  BC_DEST_TRANSIENT);
-                if bc[BC_OK] == 0 {
-                    return;
-                }
-                let else_snap = bc_snapshot_moved(&*vars, &*bc);
-                bc_join_moved_into(&mut acc, &else_snap);
-            }
-            bc_loans_extend(&mut *bc, &mut *loans, &then_loans);
-        } else {
-            bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  dest,  ctx,  BC_ESC_BLOCK_TAIL);
-            if bc[BC_OK] == 0 {
-                return;
-            }
-            let then_snap = bc_snapshot_moved(&*vars, &*bc);
-            bc_join_moved_into(&mut acc, &then_snap);
-            bc_restore_moved(&mut *vars, &before);
-            // Only one branch runs: the `else` branch does not see
-            // the loans of the other one.
-            let then_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
-            let els = ast_b(&p.nodes, e);
-            if els >= 0 {
-                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  els,  ctx,  dest);
-                if bc[BC_OK] == 0 {
-                    return;
-                }
-                let else_snap = bc_snapshot_moved(&*vars, &*bc);
-                bc_join_moved_into(&mut acc, &else_snap);
-            }
-            bc_loans_extend(&mut *bc, &mut *loans, &then_loans);
+        bc_check_block(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, lst, llen, value_dest, value_ctx, BC_ESC_BLOCK_TAIL);
+        if bc[BC_OK] == 0 {
+            return;
         }
-        bc_restore_moved(&mut *vars, &acc);
+        let then_out = bc_flow_state(&*bc, &*vars, &*loans);
+        bc_flow_push(&mut outs, bc[BC_DIVERGED], &then_out);
+        bc_set_flow_state(&mut *bc, &mut *vars, &mut *loans, &before);
+        bc[BC_DIVERGED] = 0;
+        let els = ast_b(&p.nodes, e);
+        if els >= 0 {
+            bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, els, ctx, value_dest);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+        }
+        let else_out = bc_flow_state(&*bc, &*vars, &*loans);
+        bc_flow_push(&mut outs, bc[BC_DIVERGED], &else_out);
+        bc_join_flow(&mut *bc, &mut *vars, &mut *loans, &mut *origins, &*paths, &before, &outs);
+        if outer_left == 1 {
+            bc[BC_DIVERGED] = 1;
+        }
         return;
     }
     if kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK {
@@ -3881,27 +4820,15 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         return;
     }
     if kind == AST_EXPR_LOOP {
-        let lst = ast_lst(&p.nodes, e);
-        let llen = ast_llen(&p.nodes, e);
-        bc_enter_loop(&mut *bc);
-        bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  BC_DEST_TRANSIENT,  -1,  BC_ESC_BLOCK_TAIL);
-        bc_exit_loop(&mut *bc, &mut *loopused);
+        let outer = bc_enter_loop(&mut *bc, &mut *loopused);
+        bc_check_loop_body(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, -1, ast_lst(&p.nodes, e), ast_llen(&p.nodes, e), true);
+        bc_exit_loop(&mut *bc, &mut *loopused, outer);
         return;
     }
     if kind == AST_EXPR_WHILE {
-        let cond = ast_a(&p.nodes, e);
-        let lst = ast_lst(&p.nodes, e);
-        let llen = ast_llen(&p.nodes, e);
-        bc_enter_loop(&mut *bc);
-        let mark = bc[BC_NEXT_LOAN];
-        bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  cond,  BC_CTX_READ,  BC_DEST_TRANSIENT);
-        if bc[BC_OK] == 0 {
-            bc_exit_loop(&mut *bc, &mut *loopused);
-            return;
-        }
-        let _cond_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
-        bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  BC_DEST_TRANSIENT,  -1,  BC_ESC_BLOCK_TAIL);
-        bc_exit_loop(&mut *bc, &mut *loopused);
+        let outer = bc_enter_loop(&mut *bc, &mut *loopused);
+        bc_check_loop_body(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, ast_a(&p.nodes, e), ast_lst(&p.nodes, e), ast_llen(&p.nodes, e), false);
+        bc_exit_loop(&mut *bc, &mut *loopused, outer);
         return;
     }
     if kind == AST_EXPR_FOR {
@@ -3934,7 +4861,7 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         if elem >= 0 && !tc_info_ty_is_copy(info, elem) {
             vars[id * BC_VAR_STRIDE + BC_VAR_NO_MOVE] = 1;
         }
-        bc_enter_loop(&mut *bc);
+        let outer = bc_enter_loop(&mut *bc, &mut *loopused);
         // A borrow created by the iterator must stay live for
         // the whole loop: reassign its (transient) loans to the
         // loop variable.
@@ -3946,11 +4873,12 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
             l += 1;
         }
-        bc_record_use(&mut *bc, &mut *live, &mut *loopused,  id);
-        let lst = ast_lst(&p.nodes, e);
-        let llen = ast_llen(&p.nodes, e);
-        bc_check_block(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  lst,  llen,  BC_DEST_TRANSIENT,  -1,  BC_ESC_BLOCK_TAIL);
-        bc_exit_loop(&mut *bc, &mut *loopused);
+        let from = bc_base_var(p, &*scopes, &*bc, iter);
+        if from >= 0 && it >= 0 && tc_info_ty_contains_ref(info, it) {
+            bc_transfer_loans(&mut *loans, &mut *bc, from, id, true);
+        }
+        bc_check_loop_body(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, -1, ast_lst(&p.nodes, e), ast_llen(&p.nodes, e), false);
+        bc_exit_loop(&mut *bc, &mut *loopused, outer);
         bc_pop_scope(p, &mut *bc, &mut *em, &*vars, &mut *scopes, &mut *loans);
         return;
     }
@@ -3969,51 +4897,55 @@ fn bc_check_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             return;
         }
         let scrut_ty = bc_expr_ty(p,  info, &*vars, &*scopes, &*bc, &*origins, &*paths,  scrut);
-        // v1.1 (DOGFOOD item 1): flow-sensitive moves — each arm
-        // starts from the pre-`match` moved-state, and after the
-        // `match` a variable counts as moved when it was moved
-        // before or in any arm.
-        let before = bc_snapshot_moved(&*vars, &*bc);
-        let mut acc = bc_snapshot_copy(&before);
-        // The scrutinee's borrows last for the whole `match` when
-        // its value holds a reference (the patterns bind into it).
-        // Otherwise a block arm starts without them.
+        // Every arm starts from the state before the `match`; what
+        // they end with is united afterwards.
+        let outer_left = bc[BC_DIVERGED] + 0;
         let scrut_loans = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
-        let scrut_ref = tc_info_ty_contains_ref(info, scrut_ty);
-        let mut arm_loans: Vec<i32> = Vec::new();
+        // The scrutinee's borrows last for the whole `match` when
+        // its value holds one (the patterns bind into it; `None`
+        // binds nothing). Otherwise a block arm starts without
+        // them.
+        let scrut_ref = bc_carries_borrow(info, &*bc, scrut_ty);
+        let scrut_var = bc_base_var(p, &*scopes, &*bc, scrut);
+        let before = bc_flow_state(&*bc, &*vars, &*loans);
+        let mut outs: Vec<i32> = Vec::new();
         let mut k = 0;
         while k + 1 < llen {
             let pat = p.children[lst + k];
             let body = p.children[lst + k + 1];
-            if scrut_ref || ast_kind(&p.nodes, body) != AST_EXPR_BLOCK {
+            bc_set_flow_state(&mut *bc, &mut *vars, &mut *loans, &before);
+            bc[BC_DIVERGED] = 0;
+            let none = ast_kind(&p.nodes, pat) == AST_PAT_IDENT && program_node_text(p, pat) == "None";
+            if (scrut_ref && !none) || ast_kind(&p.nodes, body) != AST_EXPR_BLOCK {
                 bc_loans_extend(&mut *bc, &mut *loans, &scrut_loans);
             }
-            bc_restore_moved(&mut *vars, &before);
             bc_push_scope(&mut *bc);
-            bc_bind_pattern(p,  info, &mut *bc,  fname, &mut *vars, &mut *scopes, &mut *origins, &*paths,  pat,  scrut_ty,  &scrut_origins);
-            if ctx == BC_CTX_DROP {
-                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  body,  BC_CTX_DROP,  BC_DEST_TRANSIENT);
-            } else {
-                bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  body,  ctx,  dest);
+            bc_bind_pattern(p, info, &mut *bc, fname, &mut *vars, &mut *scopes, &mut *origins, &*paths, pat, scrut_ty, &scrut_origins);
+            if scrut_ref {
+                bc_lend_to_bindings(info, &mut *bc, &*vars, &*scopes, &mut *loans, scrut_var, &scrut_loans);
             }
-            let body_ok = bc[BC_OK];
-            let arm_snap = bc_snapshot_moved(&*vars, &*bc);
-            bc_pop_scope(p, &mut *bc, &mut *em, &*vars, &mut *scopes, &mut *loans);
-            if body_ok == 0 {
+            if ctx == BC_CTX_DROP {
+                bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, body, BC_CTX_DROP, BC_DEST_TRANSIENT);
+            } else {
+                bc_check_expr(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, body, ctx, dest);
+            }
+            if bc[BC_OK] == 0 {
                 return;
             }
-            bc_join_moved_into(&mut acc, &arm_snap);
-            // Only one arm runs (see `if`).
-            let ended = bc_take_transient(&mut *bc, &mut *loans, mark, bc[BC_NEXT_LOAN]);
-            let mut j = 0;
-            while j < ended.len() {
-                arm_loans.push(ended[j]);
-                j += 1;
+            bc_pop_scope(p, &mut *bc, &mut *em, &*vars, &mut *scopes, &mut *loans);
+            if bc[BC_OK] == 0 {
+                return;
             }
+            let arm_out = bc_flow_state(&*bc, &*vars, &*loans);
+            bc_flow_push(&mut outs, bc[BC_DIVERGED], &arm_out);
             k += 2;
         }
-        bc_loans_extend(&mut *bc, &mut *loans, &arm_loans);
-        bc_restore_moved(&mut *vars, &acc);
+        if outs.len() > 0 {
+            bc_join_flow(&mut *bc, &mut *vars, &mut *loans, &mut *origins, &*paths, &before, &outs);
+        }
+        if outer_left == 1 {
+            bc[BC_DIVERGED] = 1;
+        }
         return;
     }
     if kind == AST_EXPR_RANGE {
@@ -4090,22 +5022,23 @@ fn bc_check_closure_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em:
         i += 1;
     }
     let saved_scopes = bc_save_prefix(&*scopes, bc[BC_SCOPE_LEN] * BC_SCOPE_STRIDE);
-    let saved_loans = bc_save_prefix(&*loans, bc[BC_LOAN_LEN] * BC_LOAN_STRIDE);
-    let saved_loop = bc_save_prefix(&*loopused, bc[BC_LOOP_LEN] * BC_LOOP_STRIDE);
-    let saved_scope_len = bc[BC_SCOPE_LEN];
-    let saved_depth = bc[BC_DEPTH];
-    let saved_loan_len = bc[BC_LOAN_LEN];
-    let saved_loop_len = bc[BC_LOOP_LEN];
-    let saved_loop_depth = bc[BC_LOOP_DEPTH];
-    let saved_ordinal = bc[BC_ORDINAL];
-    let saved_stmt_depth = bc[BC_STMT_DEPTH];
-    let saved_line = bc[BC_CUR_LINE];
+    let saved_scope_len = bc[BC_SCOPE_LEN] + 0;
+    let saved_depth = bc[BC_DEPTH] + 0;
+    let saved_fn = bc[BC_FN] + 0;
+    let saved_ordinal = bc[BC_ORDINAL] + 0;
+    // The body may run any number of times: a loop of its own.
+    let outer = bc_enter_loop(&mut *bc, &mut *loopused);
+    let saved_exits = bc[BC_EXITS] + 0;
+    let saved_left = bc[BC_DIVERGED] + 0;
+    let saved_stmt_depth = bc[BC_STMT_DEPTH] + 0;
+    let saved_line = bc[BC_CUR_LINE] + 0;
+    let first_var = bc[BC_NEXT_VAR] + 0;
     bc[BC_SCOPE_LEN] = 0;
     bc[BC_DEPTH] = 0;
-    bc[BC_LOAN_LEN] = 0;
-    bc[BC_LOOP_LEN] = 0;
-    bc[BC_LOOP_DEPTH] = 0;
+    bc[BC_FN] = -1;
     bc[BC_ORDINAL] = 0;
+    bc[BC_EXITS] = 0;
+    bc[BC_DIVERGED] = 0;
     bc[BC_CUR_LINE] = ast_line(&p.nodes, e);
     let cfname = format!("{}#closure{}", fname, id);
     bc_push_scope(&mut *bc);
@@ -4128,8 +5061,9 @@ fn bc_check_closure_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em:
             let mut olist: Vec<i32> = Vec::new();
             olist.push(BC_ORG_LOCAL);
             olist.push(pid);
-            olist.push(-1);
-            olist.push(0);
+            olist.push(paths.len());
+            olist.push(1);
+            paths.push(BC_STEP_DEREF);
             bc_set_var_borrow(&mut *vars, &mut *origins,  pid,  &olist);
         }
         j += 1;
@@ -4154,15 +5088,33 @@ fn bc_check_closure_expr(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em:
             bc_check_expr(p,  info, &mut *bc, &mut *em,  &cfname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  body,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
         }
     }
+    if bc[BC_OK] == 0 {
+        return;
+    }
+    // The closure's own variables end here.
+    let mut w = 0;
+    let mut r = 0;
+    while r < bc[BC_LOAN_LEN] {
+        let at = r * BC_LOAN_STRIDE;
+        if loans[at + BC_LOAN_ROOT] < first_var && (loans[at + BC_LOAN_BKIND] != BC_BORROWER_VAR || loans[at + BC_LOAN_BVAR] < first_var) {
+            let mut s = 0;
+            while s < BC_LOAN_STRIDE {
+                loans[w * BC_LOAN_STRIDE + s] = loans[at + s];
+                s += 1;
+            }
+            w += 1;
+        }
+        r += 1;
+    }
+    bc[BC_LOAN_LEN] = w;
     bc_restore_prefix(&mut *scopes, &saved_scopes);
-    bc_restore_prefix(&mut *loans, &saved_loans);
-    bc_restore_prefix(&mut *loopused, &saved_loop);
     bc[BC_SCOPE_LEN] = saved_scope_len;
     bc[BC_DEPTH] = saved_depth;
-    bc[BC_LOAN_LEN] = saved_loan_len;
-    bc[BC_LOOP_LEN] = saved_loop_len;
-    bc[BC_LOOP_DEPTH] = saved_loop_depth;
+    bc[BC_FN] = saved_fn;
     bc[BC_ORDINAL] = saved_ordinal;
+    bc_exit_loop(&mut *bc, &mut *loopused, outer);
+    bc[BC_EXITS] = saved_exits;
+    bc[BC_DIVERGED] = saved_left;
     bc[BC_STMT_DEPTH] = saved_stmt_depth;
     bc[BC_CUR_LINE] = saved_line;
 }
@@ -4567,7 +5519,7 @@ fn bc_check_field(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut V
 // arguments (a moved borrow ends with the call). `v.push(x)`
 // / `m.insert(k, v)` / `m.remove(k)` / `s.push_str(x)` mutate
 // the base in place, so the base is a *write* use.
-fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, callee: i32, args_start: i32, args_len: i32, dest: i32) {
+fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Vec<String>, fname: &str, vars: &mut Vec<i32>, scopes: &mut Vec<i32>, loans: &mut Vec<i32>, paths: &mut Vec<i32>, origins: &mut Vec<i32>, loopused: &mut Vec<i32>, live: &mut Vec<i32>, e: i32, callee: i32, args_start: i32, args_len: i32, dest: i32) {
     if ast_kind(&p.nodes, callee) == AST_EXPR_IDENT {
         let name = program_node_text(p, callee);
         // v4.11: calling a closure variable borrows it (it may
@@ -4578,6 +5530,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             if bc[BC_OK] == 0 {
                 return;
             }
+            let mark = bc[BC_NEXT_LOAN] + 0;
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
@@ -4586,6 +5539,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 }
                 i += 1;
             }
+            bc_store_args(p, info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, args_start, args_len, mark);
             return;
         }
         if name == "println!" || name == "print!" || name == "eprintln!" || name == "eprint!" || name == "panic!" || name == "assert!" || name == "assert_eq!" {
@@ -4755,6 +5709,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         // `size(&mut v) + size(&mut v)`.
         let ends = callee_fn >= 0 && bc_call_ends_borrows(info, callee_fn);
         let mut ended: Vec<i32> = Vec::new();
+        let first = bc[BC_NEXT_LOAN] + 0;
         let mut i = 0;
         while i < args_len {
             let mark = bc[BC_NEXT_LOAN];
@@ -4777,6 +5732,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             let _over = bc_take_transient(&mut *bc, &mut *loans, ended[j], ended[j + 1]);
             j += 2;
         }
+        bc_store_args(p, info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, args_start, args_len, first);
         return;
     }
     if ast_kind(&p.nodes, callee) == AST_EXPR_FIELD {
@@ -4902,6 +5858,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             return;
         }
         if mname == "push" || mname == "insert" {
+            let mark = bc[BC_NEXT_LOAN] + 0;
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
@@ -4920,6 +5877,10 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                 return;
             }
             bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res,  BC_USE_WRITE);
+            if bc[BC_OK] == 0 {
+                return;
+            }
+            bc_store_method_args(p, info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, base, args_start, args_len, mark);
             return;
         }
         if mname == "remove" {
@@ -5042,8 +6003,9 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         // read and then write-checked through its place (as
         // for `.push_str()` above). Falls through to the
         // read treatment below when it is not a trait call.
-        let tkind = bc_resolve_trait_call(p,  info,  fname, &*vars, &*scopes, &*bc, &*origins, &*paths,  base, &mname);
+        let tkind = bc_resolve_trait_call(p,  info, &*vars, &*scopes, &*bc, &*origins, &*paths,  base, &mname);
         if tkind >= 0 {
+            let mark = bc[BC_NEXT_LOAN] + 0;
             let mut i = 0;
             while i < args_len {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
@@ -5054,6 +6016,10 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
             }
             if tkind == 0 {
                 bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                bc_store_args(p, info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, args_start, args_len, mark);
                 return;
             }
             bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  base,  BC_CTX_READ,  BC_DEST_TRANSIENT);
@@ -5067,7 +6033,34 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
                     return;
                 }
                 bc_check_place_roots(p, &mut *bc, &mut *em, &*vars, &*loans, &*paths,  &res,  BC_USE_WRITE);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+                bc_store_method_args(p, info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, base, args_start, args_len, mark);
+                if bc[BC_OK] == 0 {
+                    return;
+                }
             }
+            // v4.12.3: the result may borrow from the receiver.
+            if tc_info_ty_contains_ref(info, bc_expr_ty(p, info, &*vars, &*scopes, &*bc, &*origins, &*paths, e)) {
+                let mut through = -1;
+                if ast_kind(&p.nodes, base) == AST_EXPR_IDENT {
+                    let id = bc_lookup_var(p, &*scopes, &*bc, ast_text(&p.nodes, base));
+                    if id >= 0 && tc_info_ty_kind(info, vars[id * BC_VAR_STRIDE + BC_VAR_TY]) == TY_REF {
+                        through = id;
+                    }
+                }
+                if through >= 0 {
+                    let res = bc_resolve_deref_var(info, &*vars, &*origins, &*paths, through);
+                    bc_borrow_place(p, &mut *bc, &mut *em, &*vars, &mut *loans, &mut *paths, &res, tkind == 2, BC_DEST_TRANSIENT);
+                } else {
+                    bc_check_borrow(p, info, &mut *bc, &mut *em, fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live, base, tkind == 2, BC_DEST_TRANSIENT);
+                }
+                if bc[BC_OK] == 0 {
+                    return;
+                }
+            }
+            bc_store_args(p, info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, args_start, args_len, mark);
             return;
         }
     }
@@ -5080,6 +6073,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
     if bc[BC_OK] == 0 {
         return;
     }
+    let mark = bc[BC_NEXT_LOAN] + 0;
     let mut i = 0;
     while i < args_len {
         bc_check_expr(p,  info, &mut *bc, &mut *em,  fname, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, &mut *loopused, &mut *live,  p.children[args_start + i],  BC_CTX_MOVE,  BC_DEST_TRANSIENT);
@@ -5088,6 +6082,7 @@ fn bc_check_call(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut Ve
         }
         i += 1;
     }
+    bc_store_args(p, info, &mut *bc, &mut *em, &mut *vars, &mut *scopes, &mut *loans, &mut *paths, &mut *origins, args_start, args_len, mark);
 }
 
 // ---------- functions / entry point ----------
@@ -5124,8 +6119,9 @@ fn bc_walk_fn_body(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut 
                 let mut olist: Vec<i32> = Vec::new();
                 olist.push(BC_ORG_LOCAL);
                 olist.push(id);
-                olist.push(-1);
-                olist.push(0);
+                olist.push(paths.len());
+                olist.push(1);
+                paths.push(BC_STEP_DEREF);
                 bc_set_var_borrow(&mut *vars, &mut *origins,  id,  &olist);
             }
             i += 1;
@@ -5139,14 +6135,20 @@ fn bc_walk_fn_body(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &mut 
 // Run the borrow checker on a program that already passed the
 // type checker. Returns the first borrow error found.
 pub fn borrowck_check(p: &Program, info: &ProgramInfo) -> BorrowckResult {
+    let guards = bc_uses_guards(info);
     let mut i = 0;
     while i < p.roots.len() {
         let node = p.roots[i];
         if ast_kind(&p.nodes, node) == AST_ITEM_FN {
             let fname = program_node_text(p, node);
-            let mut live = bc_liveness_compute(p,  info,  node);
+            let mut loopused: Vec<i32> = Vec::new();
+            let mut live = bc_liveness_compute(p, info, node, guards, &mut loopused);
             let mut bc = bc_state_new();
             bc[BC_MODE] = BC_CHECK;
+            bc[BC_FN] = tc_info_fn(info, &fname);
+            if guards {
+                bc[BC_GUARDS] = 1;
+            }
             bc[BC_CUR_FILE] = bc_node_file(p, node) + 0;
             bc[BC_CUR_LINE] = ast_line(&p.nodes, node);
             bc[BC_CUR_COL] = ast_col(&p.nodes, node);
@@ -5158,7 +6160,6 @@ pub fn borrowck_check(p: &Program, info: &ProgramInfo) -> BorrowckResult {
             let mut loans: Vec<i32> = Vec::new();
             let mut paths: Vec<i32> = Vec::new();
             let mut origins: Vec<i32> = Vec::new();
-            let mut loopused: Vec<i32> = Vec::new();
             bc_walk_fn_body(p,  info,  &mut bc,  &mut em,  &fname,  &mut vars,  &mut scopes,  &mut loans,  &mut paths,  &mut origins,  &mut loopused,  &mut live,  node);
             if bc[BC_OK] == 0 {
                 let msg = format!("{}", em[0]);

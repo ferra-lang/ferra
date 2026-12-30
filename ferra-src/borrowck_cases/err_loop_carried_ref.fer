@@ -1,0 +1,13 @@
+// From the second round on `r` points at `x`.
+fn main() {
+    let y: i64 = 1;
+    let mut x: i64 = 5;
+    let mut r = &y;
+    let mut i = 0;
+    while i < 3 {
+        x = x + 1;
+        println!("{}", *r);
+        r = &x;
+        i = i + 1;
+    }
+}

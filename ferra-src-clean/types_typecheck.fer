@@ -185,10 +185,105 @@ pub struct ProgramInfo {
     // borrow checker and IR lowering read these; they never
     // re-derive captures.
     closures: Vec<i32>,
+    // v4.12.3: the distinct types of `tys` by how they are
+    // written: `tynames[k]` is written like type `tyfirst[k]`,
+    // and `tyslots` is an open-addressing table of `k`s (-1
+    // free). `tys` holds many equal types, and the borrow checker
+    // looks types up by name for most expressions.
+    tynames: Vec<String>,
+    tyfirst: Vec<i32>,
+    tyslots: Vec<i32>,
 }
 
 pub fn tc_info_new(ok: bool, err_message: String, err_file: String, err_line: i32, err_col: i32, tys: Vec<i32>, tych: Vec<i32>, ss: Vec<String>, ch: Vec<i32>, defs: Vec<i32>, vartypes: Vec<i32>, impl_trait_concrete: Vec<i32>, closures: Vec<i32>) -> ProgramInfo {
-    return ProgramInfo { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, tys: tys, tych: tych, ss: ss, ch: ch, defs: defs, vartypes: vartypes, impl_trait_concrete: impl_trait_concrete, closures: closures };
+    let mut tys = tys;
+    let mut tynames: Vec<String> = Vec::new();
+    let mut tyfirst: Vec<i32> = Vec::new();
+    let mut tyslots: Vec<i32> = Vec::new();
+    if ok {
+        tc_index_types(&mut tys, &tych, &ss, &mut tynames, &mut tyfirst, &mut tyslots);
+    }
+    return ProgramInfo { ok: ok, err_message: err_message, err_file: err_file, err_line: err_line, err_col: err_col, tys: tys, tych: tych, ss: ss, ch: ch, defs: defs, vartypes: vartypes, impl_trait_concrete: impl_trait_concrete, closures: closures, tynames: tynames, tyfirst: tyfirst, tyslots: tyslots };
+}
+
+// Fill the by-name index of `tys`. For every type `T` the
+// types of `&x` and `&mut x` are added as well (`&[E]` for a
+// `Vec<E>`): the program may borrow a variable without ever naming
+// the type of the borrow.
+fn tc_index_types(tys: &mut Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, names: &mut Vec<String>, first: &mut Vec<i32>, slots: &mut Vec<i32>) {
+    let mut i = 0;
+    while i < 1024 {
+        slots.push(-1);
+        i += 1;
+    }
+    let n = tys.len() / TY_STRIDE;
+    let mut t = 0;
+    while t < n {
+        tc_index_type(&*tys, tych, ss, &mut *names, &mut *first, &mut *slots, t);
+        t += 1;
+    }
+    let distinct = first.len();
+    let mut d = 0;
+    while d < distinct {
+        let mut inner = first[d];
+        d += 1;
+        let k = ty_kind(&*tys, inner);
+        if k == TY_ERROR || k == TY_NEVER {
+            continue;
+        }
+        if k == TY_VEC || k == TY_ARRAY {
+            let el = ty_a(&*tys, inner);
+            inner = ty_slice(&mut *tys, el);
+            tc_index_type(&*tys, tych, ss, &mut *names, &mut *first, &mut *slots, inner);
+        }
+        let shared = ty_ref(&mut *tys, 0, inner);
+        tc_index_type(&*tys, tych, ss, &mut *names, &mut *first, &mut *slots, shared);
+        let unique = ty_ref(&mut *tys, 1, inner);
+        tc_index_type(&*tys, tych, ss, &mut *names, &mut *first, &mut *slots, unique);
+    }
+}
+
+fn tc_index_type(tys: &Vec<i32>, tych: &Vec<i32>, ss: &Vec<String>, names: &mut Vec<String>, first: &mut Vec<i32>, slots: &mut Vec<i32>, t: i32) {
+    let name = ty_to_string(tys, tych, ss, t);
+    let at = tc_type_slot(&*names, &*slots, &name);
+    if slots[at] >= 0 {
+        return;
+    }
+    slots[at] = names.len();
+    names.push(name);
+    first.push(t);
+    if names.len() * 2 < slots.len() {
+        return;
+    }
+    // Half full: twice the slots.
+    let size = slots.len() * 2;
+    slots.clear();
+    let mut i = 0;
+    while i < size {
+        slots.push(-1);
+        i += 1;
+    }
+    let mut k = 0;
+    while k < names.len() {
+        let s = tc_type_slot(&*names, &*slots, &names[k]);
+        slots[s] = k;
+        k += 1;
+    }
+}
+
+// The slot `name` is in, or the free one it belongs in.
+fn tc_type_slot(names: &Vec<String>, slots: &Vec<i32>, name: &str) -> i32 {
+    let mut h = 7;
+    let mut i = 0;
+    while i < name.len() {
+        h = (h * 31 + (name[i] as i32)) % 16777213;
+        i += 1;
+    }
+    let mut at = h % slots.len();
+    while slots[at] >= 0 && names[slots[at]] != name {
+        at = (at + 1) % slots.len();
+    }
+    return at;
 }
 
 // v4.11: the offset of closure `id`'s record in a flat
@@ -505,7 +600,7 @@ pub fn tc_info_ty_is_copy(info: &ProgramInfo, t: i32) -> bool {
 // True when the type contains a reference anywhere.
 pub fn tc_info_ty_contains_ref(info: &ProgramInfo, t: i32) -> bool {
     if t < 0 {
-        return false;
+        return t == TY_UNKNOWN_REF;
     }
     return ty_contains_ref(&info.tys, &info.tych, t);
 }
@@ -879,17 +974,28 @@ pub fn tc_info_ty_named_name(info: &ProgramInfo, t: i32) -> String {
     return ty_named_name(&info.tys, &info.ss, t);
 }
 
+// v4.12.3: what `tc_info_find_ty` returns for a type that is not in
+// the table but holds a reference.
+pub const TY_UNKNOWN_REF: i32 = -2;
+
 // First type index whose rendering equals `s`, or -1. The
 // borrow checker renders the type it needs (e.g. `&str`,
 // `Vec<i32>`, `Option<String>`) and looks it up here instead
 // of building a new `Ty` in the (borrowed, immutable) arena.
 pub fn tc_info_find_ty(info: &ProgramInfo, s: &str) -> i32 {
-    let n = info.tys.len() / TY_STRIDE;
+    if info.tyslots.len() == 0 {
+        return -1;
+    }
+    let k = info.tyslots[tc_type_slot(&info.tynames, &info.tyslots, s)];
+    if k >= 0 {
+        return info.tyfirst[k];
+    }
+    // v4.12.3: a type the program never names, but one that
+    // holds a reference (`TY_UNKNOWN_REF`).
     let mut i = 0;
-    while i < n {
-        let cand = ty_to_string(&info.tys, &info.tych, &info.ss, i);
-        if cand == s {
-            return i;
+    while i < s.len() {
+        if s[i] == '&' {
+            return TY_UNKNOWN_REF;
         }
         i += 1;
     }

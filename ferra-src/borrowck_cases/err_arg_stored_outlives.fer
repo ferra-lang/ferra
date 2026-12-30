@@ -1,0 +1,13 @@
+// As err_arg_stored_in_arg.fer, but the stored value goes away.
+fn put(v: &mut Vec<&i64>, x: &i64) {
+    v.push(x);
+}
+
+fn main() {
+    let mut v: Vec<&i64> = Vec::new();
+    {
+        let x: i64 = 5;
+        put(&mut v, &x);
+    }
+    println!("{}", *v[0]);
+}

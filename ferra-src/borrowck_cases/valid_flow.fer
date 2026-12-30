@@ -1,0 +1,81 @@
+// Accepted: borrows that ended, and moved values assigned again.
+trait Tick {
+    fn tick(&mut self);
+}
+
+struct C {
+    n: i64,
+}
+
+impl Tick for C {
+    fn tick(&mut self) {
+        self.n += 1;
+    }
+}
+
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+fn put(v: &mut Vec<&i64>, x: &i64) {
+    v.push(x);
+}
+
+fn size(o: Option<String>) -> i64 {
+    match o {
+        Some(s) => {
+            return s.len() as i64;
+        }
+        None => {
+            return 0;
+        }
+    }
+}
+
+fn fill(a: &Vec<i64>, out: &mut Vec<i64>) {
+    out[0] = a[0] + 1;
+}
+
+fn numbers(f: &mut Vec<i64>, out: &mut Vec<i64>) {
+    let mut i = 0;
+    while i < 3 {
+        fill(&*f, &mut *out);
+        f[0] = out[0];
+        i += 1;
+    }
+    fill(f, out);
+    let c = out[0];
+    f[0] = c;
+    fill(f, out);
+}
+
+fn main() {
+    let mut x: i64 = 5;
+    println!("{}", *id(&x));
+    x = 6;
+    {
+        let mut v: Vec<&i64> = Vec::new();
+        put(&mut v, &x);
+        println!("{}", *v[0]);
+    }
+    x = 7;
+    let mut c = C { n: x };
+    c.tick();
+    let mut o: Option<String> = Some("ab".to_string());
+    let mut i = 0;
+    let mut t: i64 = 0;
+    while i < 3 {
+        t += size(o);
+        if i == 0 {
+            o = None;
+        } else {
+            o = Some("abcd".to_string());
+        }
+        i += 1;
+    }
+    println!("{} {}", c.n, t);
+    let mut f: Vec<i64> = vec![0];
+    let mut out: Vec<i64> = vec![0];
+    numbers(&mut f, &mut out);
+    println!("{}", out[0]);
+}

@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-30. Current version: **4.12.2** (local branch
+Updated: 2026-12-30. Current version: **4.12.3** (local branch
 `ergonomics-4.12`, not pushed/released; before it 4.11.0: gaps batch: Windows CI stub, `HashMap::entries`, ui widgets, `std::time`/`std::io` on Windows + macOS ARM64, closures; release pending CI; v4.10.1/v4.10.0 remain unreleased, v4.9.0 was previously released).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
@@ -20,6 +20,13 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-15)
 
+- **v4.12.3 (2026-12-30, same local branch, not pushed/released):**
+  the two borrow-checker holes left open in 4.12.1 are closed in both
+  compilers (`docs/DOGFOOD.md` #19); also fixed: values freed twice when
+  moved and assigned again (#20), and a crash in `try_clone` on Linux
+  (#21). `cargo test` 588; stage-2 == stage-3 (4,298,968 bytes).
+  Design `docs/design/V4.12.md` §13.
+
 - **v4.12.2 (2026-12-30, same local branch, not pushed/released):**
   register allocation and x86-64 shortcuts ported to the Ferra-written
   compiler (`codegen_regalloc.fer`; simulator 4992 -> 1027 ms, the Rust
@@ -30,7 +37,7 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 - **v4.12.1 (2026-12-30, same local branch, not pushed/released):**
   argument borrows end with the call, nested-block soundness fix, all
   16 self-hosted driver suites pass again. `cargo test` 584; stage-2 ==
-  stage-3 (7,076,064 bytes). Two borrow-checker holes remain open:
+  stage-3 (7,076,064 bytes). Two borrow-checker holes were left open (closed in 4.12.3):
   `docs/DOGFOOD.md` #19. Design `docs/design/V4.12.md` §10–§11.
 
 - **Ergonomics batch (v4.12, 2026-12-29, local commits on

@@ -190,7 +190,7 @@ fn main() -> i32 {
     if expect_borrow_err("ferra-src/borrowck_cases/vec_use_after_move2.fer".to_string(), "use of moved value `v` (moved at line 3)", 4, "synth-vec-use-after-move2") { passed += 1; } else { failed += 1; }
     if expect_borrow_err("ferra-src/borrowck_cases/push_while_borrowed2.fer".to_string(), "cannot assign to `v` because it is borrowed", 4, "synth-push-while-borrowed2") { passed += 1; } else { failed += 1; }
     if expect_borrow_err("ferra-src/borrowck_cases/reborrow_freeze.fer".to_string(), "cannot move out of `m` because it is borrowed", 5, "synth-reborrow-freeze") { passed += 1; } else { failed += 1; }
-    if expect_borrow_err("ferra-src/borrowck_cases/move_in_loop2.fer".to_string(), "use of moved value `s` (moved at line 5)", 8, "synth-move-in-loop2") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/move_in_loop2.fer".to_string(), "use of moved value `s` (moved at line 5)", 5, "synth-move-in-loop2") { passed += 1; } else { failed += 1; }
     // v1.1 traits: a by-value trait method moves its receiver;
     // a `&mut self` trait method writes through its receiver.
     if expect_borrow_err("ferra-src/borrowck_cases/trait_use_after_move.fer".to_string(), "use of moved value `p` (moved at line 12)", 13, "synth-trait-use-after-move") { passed += 1; } else { failed += 1; }
@@ -207,6 +207,14 @@ fn main() -> i32 {
     if expect_borrow_err("ferra-src/borrowck_cases/err_two_mut_args.fer".to_string(), "cannot borrow `x` as mutable more than once at a time (first borrowed at line 8)", 8, "v4121-two-mut-args") { passed += 1; } else { failed += 1; }
     if expect_borrow_err("ferra-src/borrowck_cases/err_guard_two_locks.fer".to_string(), "cannot use `m` because it is mutably borrowed", 9, "v4121-guard-two-locks") { passed += 1; } else { failed += 1; }
     if expect_borrow_err("ferra-src/borrowck_cases/err_result_borrows.fer".to_string(), "cannot borrow `v` as mutable because it is also borrowed as immutable (borrowed at line 13)", 13, "v4121-result-borrows") { passed += 1; } else { failed += 1; }
+    // v4.12.3: references kept through a call, and flow-sensitive loans.
+    if expect_borrow_err("ferra-src/borrowck_cases/err_arg_stored_in_arg.fer".to_string(), "cannot assign to `x` because it is borrowed", 10, "v4123-arg-stored-in-arg") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_arg_stored_outlives.fer".to_string(), "borrowed value `x` does not live long enough", 10, "v4123-arg-stored-outlives") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_generic_ret_ref.fer".to_string(), "cannot assign to `x` because it is borrowed", 9, "v4123-generic-ret-ref") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_trait_ret_ref.fer".to_string(), "cannot assign to `h.v` because it is borrowed", 18, "v4123-trait-ret-ref") { passed += 1; } else { failed += 1; }
+    if expect_borrow_err("ferra-src/borrowck_cases/err_loop_carried_ref.fer".to_string(), "cannot assign to `x` because it is borrowed", 8, "v4123-loop-carried-ref") { passed += 1; } else { failed += 1; }
+    if expect_ok("ferra-src/borrowck_cases/valid_flow.fer".to_string(), "v4123-valid-flow") { passed += 1; } else { failed += 1; }
+    if expect_ok("tests/move_then_reassign.fer".to_string(), "v4123-move-then-reassign") { passed += 1; } else { failed += 1; }
     if expect_ok("ferra-src/borrowck_cases/valid_reborrow.fer".to_string(), "synth-valid-reborrow") { passed += 1; } else { failed += 1; }
     if expect_ok("ferra-src/borrowck_cases/valid_nll.fer".to_string(), "synth-valid-nll") { passed += 1; } else { failed += 1; }
     if expect_ok("ferra-src/borrowck_cases/valid_move_after_last_use.fer".to_string(), "synth-valid-move-after-last-use") { passed += 1; } else { failed += 1; }

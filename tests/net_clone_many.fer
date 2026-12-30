@@ -1,0 +1,26 @@
+// v4.12.3: `try_clone` kept the old socket in a register that the
+// allocator overwrites when it maps a fresh chunk (or waits for another
+// thread), and crashed. Enough clones to go through many chunks.
+// Expected stdout: `cloned 40000`.
+fn main() {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:18197") {
+        Ok(l) => l,
+        Err(e) => {
+            println!("bind err {}", e);
+            return;
+        },
+    };
+    let mut n = 0;
+    while n < 40000 {
+        match listener.try_clone() {
+            Ok(_c) => {
+                n += 1;
+            },
+            Err(e) => {
+                println!("clone err {}", e);
+                return;
+            },
+        }
+    }
+    println!("cloned {}", n);
+}

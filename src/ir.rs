@@ -1257,6 +1257,26 @@ struct VarSlot {
     temp: Temp,
     ty: IrTy,
     owned: bool,
+    /// Identifies this declaration in `FnLower::drop_events`.
+    id: usize,
+}
+
+/// v4.12.3: what lowering did to a heap variable, and where. `owned`
+/// follows the source text, so it cannot tell apart a variable moved
+/// in one branch and assigned again in the other, or one moved at the
+/// end of a loop body and assigned at its start: the drop freed a value
+/// that had a new owner. A variable that is both moved and assigned
+/// again gets a run-time flag instead (`resolve_drop_flags`).
+#[derive(Debug, Clone)]
+enum DropEvent {
+    Declare(bool),
+    Moved,
+    Assigned,
+    /// The drop code between these two is already emitted.
+    DropBegin,
+    DropEnd,
+    /// `owned` was false here, so no drop code was emitted.
+    MaybeDrop(Temp, IrTy),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2994,6 +3014,10 @@ struct FnLower {
     /// `file:line:col` like the other stages.
     cur_line: usize,
     cur_col: usize,
+    /// (instruction index, variable id, event) for the function
+    /// being lowered, in emission order.
+    drop_events: Vec<(usize, usize, DropEvent)>,
+    var_ids: usize,
 }
 
 impl FnLower {
@@ -3033,6 +3057,8 @@ impl FnLower {
             expected: None,
             cur_line: 0,
             cur_col: 0,
+            drop_events: Vec::new(),
+            var_ids: 0,
         }
     }
 
@@ -3259,8 +3285,103 @@ impl FnLower {
     }
 
     fn declare_var(&mut self, name: String, temp: Temp, ty: IrTy, owned: bool) {
+        let id = self.var_ids;
+        self.var_ids += 1;
+        if Self::is_heap_ty(&ty) {
+            self.drop_event(id, DropEvent::Declare(owned));
+        }
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, VarSlot { temp, ty, owned });
+            scope.insert(name, VarSlot { temp, ty, owned, id });
+        }
+    }
+
+    fn drop_event(&mut self, id: usize, ev: DropEvent) {
+        self.drop_events.push((self.instrs.len(), id, ev));
+    }
+
+    /// Drop the value of a variable. When it is not (statically)
+    /// owned here nothing is emitted yet; see `resolve_drop_flags`.
+    fn drop_var(&mut self, slot: &VarSlot) {
+        if slot.owned {
+            self.drop_event(slot.id, DropEvent::DropBegin);
+            self.emit_drop_value(slot.temp, &slot.ty);
+            self.drop_event(slot.id, DropEvent::DropEnd);
+        } else {
+            self.drop_event(
+                slot.id,
+                DropEvent::MaybeDrop(slot.temp, slot.ty.clone()),
+            );
+        }
+    }
+
+    /// v4.12.3: run once a function body is lowered. Every variable
+    /// that was both moved and assigned again gets a flag temp: 1 while
+    /// it owns a value, 0 after a move, tested before each drop. All
+    /// other variables keep the code already emitted.
+    fn resolve_drop_flags(&mut self) {
+        let events = std::mem::take(&mut self.drop_events);
+        let mut moved = HashSet::new();
+        let mut assigned = HashSet::new();
+        for (_, id, ev) in &events {
+            match ev {
+                DropEvent::Moved => {
+                    moved.insert(*id);
+                }
+                DropEvent::Assigned => {
+                    assigned.insert(*id);
+                }
+                _ => {}
+            }
+        }
+        if moved.is_disjoint(&assigned) {
+            return;
+        }
+        let old = std::mem::take(&mut self.instrs);
+        let mut flags: HashMap<usize, Temp> = HashMap::new();
+        let mut skip: LabelId = 0;
+        let mut events = events
+            .into_iter()
+            .filter(|(_, id, _)| moved.contains(id) && assigned.contains(id))
+            .peekable();
+        let total = old.len();
+        let mut old = old.into_iter();
+        for at in 0..=total {
+            while let Some((_, id, ev)) = events.next_if(|e| e.0 == at) {
+                let flag = match flags.get(&id) {
+                    Some(f) => *f,
+                    None => {
+                        let f = self.fresh_temp();
+                        flags.insert(id, f);
+                        f
+                    }
+                };
+                match ev {
+                    DropEvent::Declare(owned) => self.emit(IrInstr::Const {
+                        dest: flag,
+                        val: owned as i64,
+                    }),
+                    DropEvent::Moved => {
+                        self.emit(IrInstr::Const { dest: flag, val: 0 })
+                    }
+                    DropEvent::Assigned => {
+                        self.emit(IrInstr::Const { dest: flag, val: 1 })
+                    }
+                    DropEvent::DropBegin => {
+                        skip = self.fresh_label();
+                        self.emit(IrInstr::JumpIfNot { cond: flag, label: skip });
+                    }
+                    DropEvent::DropEnd => self.emit(IrInstr::Label(skip)),
+                    DropEvent::MaybeDrop(temp, ty) => {
+                        let skip = self.fresh_label();
+                        self.emit(IrInstr::JumpIfNot { cond: flag, label: skip });
+                        self.emit_drop_value(temp, &ty);
+                        self.emit(IrInstr::Label(skip));
+                    }
+                }
+            }
+            if let Some(ins) = old.next() {
+                self.emit(ins);
+            }
         }
     }
 
@@ -3639,12 +3760,12 @@ impl FnLower {
     fn drop_scopes_above(&mut self, depth: usize, except: Option<Temp>) {
         // Collect first: emitting needs `&mut self`, which cannot
         // overlap the borrow of the scopes.
-        let mut drops: Vec<(Temp, IrTy)> = Vec::new();
+        let mut drops: Vec<VarSlot> = Vec::new();
         // Scopes with index >= depth, innermost first.
         for scope in self.scopes.iter().rev().take(self.scopes.len() - depth) {
             let mut owned: Vec<&VarSlot> = scope
                 .values()
-                .filter(|s| s.owned && Self::is_heap_ty(&s.ty))
+                .filter(|s| Self::is_heap_ty(&s.ty))
                 .collect();
             // Highest temp first: inner values (declared later) drop
             // before the values they may have been built from.
@@ -3653,13 +3774,13 @@ impl FnLower {
                 if Some(slot.temp) == except {
                     continue;
                 }
-                drops.push((slot.temp, slot.ty.clone()));
+                drops.push(slot.clone());
             }
         }
         // Phase 7: `emit_drop_value` also drops an enum's live heap
         // payload and a `Vec<String>`'s elements, not just the box.
-        for (src, ty) in drops {
-            self.emit_drop_value(src, &ty);
+        for slot in drops {
+            self.drop_var(&slot);
         }
     }
 
@@ -3701,6 +3822,8 @@ impl FnLower {
             if let Some(slot) = scope.get_mut(name) {
                 if Self::is_heap_ty(&slot.ty) {
                     slot.owned = false;
+                    let id = slot.id;
+                    self.drop_event(id, DropEvent::Moved);
                 }
                 return;
             }
@@ -3787,6 +3910,8 @@ impl FnLower {
         self.temps = 0;
         self.multi.clear();
         self.instrs = Vec::new();
+        self.drop_events.clear();
+        self.var_ids = 0;
         self.scopes = vec![HashMap::new()];
         self.loops = Vec::new();
         self.cur_ret = sig.ret.clone();
@@ -3884,6 +4009,7 @@ impl FnLower {
                 }
             }
         }
+        self.resolve_drop_flags();
         Ok(IrFn {
             name: f.name.clone(),
             params: sig.params,
@@ -3910,6 +4036,8 @@ impl FnLower {
         self.temps = 0;
         self.multi.clear();
         self.instrs = Vec::new();
+        self.drop_events.clear();
+        self.var_ids = 0;
         self.scopes = vec![HashMap::new()];
         self.loops = Vec::new();
         self.cur_ret = ret;
@@ -4262,6 +4390,7 @@ impl FnLower {
                 }
             }
         }
+        self.resolve_drop_flags();
         Ok(IrFn {
             name,
             params,
@@ -5361,10 +5490,14 @@ impl FnLower {
 
     /// B0a: mark a variable as owning a heap value (e.g. after a
     /// heap value is assigned into one of its fields).
-    fn set_owned(&mut self, name: &str, owned: bool) {
+    fn set_owned(&mut self, name: &str) {
         for scope in self.scopes.iter_mut().rev() {
             if let Some(s) = scope.get_mut(name) {
-                s.owned = owned;
+                s.owned = true;
+                if Self::is_heap_ty(&s.ty) {
+                    let id = s.id;
+                    self.drop_event(id, DropEvent::Assigned);
+                }
                 return;
             }
         }
@@ -5521,20 +5654,15 @@ impl FnLower {
                 let slot = self.lookup_var(name).ok_or_else(|| {
                     format!("internal error: unknown variable `{name}` reached codegen")
                 })?;
-                if Self::is_heap_ty(&slot.ty) && slot.owned {
+                if Self::is_heap_ty(&slot.ty) {
                     // Phase 7: drop the old value's payload too
                     // (an `Option<String>`'s `String`, a
                     // `Vec<String>`'s elements).
-                    self.emit_drop_value(slot.temp, &slot.ty);
+                    self.drop_var(&slot);
                 }
                 self.emit_copy_value(slot.temp, src, &slot.ty);
                 if Self::is_heap_ty(&slot.ty) {
-                    for scope in self.scopes.iter_mut().rev() {
-                        if let Some(s) = scope.get_mut(name) {
-                            s.owned = true;
-                            break;
-                        }
-                    }
+                    self.set_owned(name);
                 }
                 Ok(())
             }
@@ -5626,7 +5754,7 @@ impl FnLower {
                 self.store_field_value(loc, src, &fty);
                 if Self::is_heap_ty(&fty) {
                     if let Some(root) = root {
-                        self.set_owned(&root, true);
+                        self.set_owned(&root);
                     }
                 }
                 Ok(())
@@ -9590,7 +9718,7 @@ impl FnLower {
                     });
                 }
                 if Self::is_heap_ty(ty) {
-                    self.set_owned(name, true);
+                    self.set_owned(name);
                 }
                 Ok(())
             }
@@ -9621,7 +9749,7 @@ impl FnLower {
                 let (loc, fty, root, _) = self.field_loc(inner, name)?;
                 self.store_field_value(loc, new, &fty);
                 if let Some(root) = root {
-                    self.set_owned(&root, true);
+                    self.set_owned(&root);
                 }
                 Ok(())
             }
@@ -13353,7 +13481,7 @@ impl FnLower {
                                     self.field_loc(inner, name)?;
                                 self.store_field_value(loc, bt, &fty);
                                 if let Some(root) = root {
-                                    self.set_owned(&root, true);
+                                    self.set_owned(&root);
                                 }
                             }
                             Expr::Index { .. } => {

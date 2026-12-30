@@ -194,6 +194,26 @@ enum Borrower {
     Escaped,
 }
 
+/// v4.12.3: what a point of the function knows about borrows and moves:
+/// the live loans, and for every variable its moved state and origins.
+/// Branches start from a copy of it and the copies are united after.
+#[derive(Debug, Clone)]
+struct FlowState {
+    loans: Vec<Loan>,
+    vars: HashMap<VarId, (bool, usize, Vec<Origin>)>,
+}
+
+/// v4.12.3: the states that leave the body of an enclosing loop early.
+#[derive(Debug, Default)]
+struct LoopExits {
+    breaks: Vec<FlowState>,
+    continues: Vec<FlowState>,
+}
+
+/// v4.12.3: rounds after which a loop body is not walked again even
+/// though its loans still grow (`cur = &(*cur).next` never settles).
+const MAX_LOOP_ROUNDS: usize = 10;
+
 /// One active borrow: the place it borrows, whether it is mutable, and
 /// who holds it.
 #[derive(Debug, Clone)]
@@ -222,6 +242,17 @@ struct Loan {
 }
 
 impl Loan {
+    /// v4.12.3: the same borrow held by the same holder, wherever it was
+    /// created.
+    fn same(&self, o: &Loan) -> bool {
+        self.root == o.root
+            && self.borrower == o.borrower
+            && self.mutable == o.mutable
+            && self.freeze == o.freeze
+            && self.derived_from == o.derived_from
+            && self.path == o.path
+    }
+
     fn borrower_as_var(&self) -> Option<VarId> {
         match self.borrower {
             Borrower::Var(v) => Some(v),
@@ -256,6 +287,8 @@ struct VarState {
     /// constant). Unknown origins are listed explicitly as
     /// `Origin::Unknown`.
     borrow_of: Vec<Origin>,
+    /// v4.12.3: the innermost loop around the declaration.
+    in_loop: usize,
 }
 
 /// The resolution of a place expression: the variable(s) it may refer to
@@ -268,6 +301,29 @@ struct PlaceRes {
     roots: Vec<(VarId, Vec<PathElem>)>,
     /// Variables dereferenced while resolving the place.
     intermediates: Vec<VarId>,
+}
+
+/// v4.12.3: one use of a variable (Analyze pass).
+#[derive(Debug, Clone, Copy)]
+struct Use {
+    seq: usize,
+    /// The innermost loop around it.
+    in_loop: usize,
+    /// `x = value;` as a statement of the loop body itself: whatever `x`
+    /// held before is gone on every path through here.
+    replaces: bool,
+}
+
+/// v4.12.3: a loop, for the liveness query.
+#[derive(Debug, Clone, Default)]
+struct LoopInfo {
+    parent: usize,
+    /// Scope depth of the body's own statements (0: not in the body).
+    depth: usize,
+    /// First sequence number after the loop.
+    end: usize,
+    /// Where a `break` or `continue` leaves this loop's body.
+    jumps: Vec<usize>,
 }
 
 struct BChecker<'a> {
@@ -285,7 +341,7 @@ struct BChecker<'a> {
     vars: HashMap<VarId, VarState>,
     next_var: VarId,
     /// Statement sequence number, incremented per statement in walk
-    /// order. Identical in both passes, so `last_use` (computed in the
+    /// order. Identical in both passes, so `uses` (recorded in the
     /// Analyze pass) lines up with the Check pass.
     seq: usize,
     /// Scope depth at the start of the innermost statement being checked
@@ -297,26 +353,31 @@ struct BChecker<'a> {
     /// LSP (§6.5): file of the function currently being checked,
     /// from `Program::item_files`.
     cur_file: Option<std::path::PathBuf>,
-    /// Last statement sequence number at which each variable was used
-    /// (Analyze pass). A variable never used has no entry.
-    last_use: HashMap<VarId, usize>,
-    /// v1.2: variables holding a `MutexGuard` (or a value a guard
-    /// flowed into, e.g. a struct holding one). Their loans are
-    /// extended to the end of their scope in the Analyze pass (see
-    /// `pop_scope`): the IR unlocks a guard when its scope ends,
-    /// not at its last use, so expiring the loan any earlier would
-    /// let a second `lock()` compile while the first guard still
-    /// holds the runtime lock (a deadlock, not a borrow error).
-    guard_vars: HashSet<VarId>,
+    /// v4.12.3: every use of each variable, in walk order (Analyze
+    /// pass). A variable never used has no entry.
+    uses: HashMap<VarId, Vec<Use>>,
     loans: Vec<Loan>,
     /// v4.12.1: the `born` number of the next loan.
     next_loan: usize,
     /// v4.12.1: `next_loan` when the innermost open block was entered.
     loan_floor: usize,
-    /// One set per enclosing loop, collecting the variables used inside
-    /// that loop's body so their last use can be bumped to the end of the
-    /// loop (see the header note).
-    loop_stack: Vec<HashSet<VarId>>,
+    /// v4.12.3: every loop of the function in walk order, filled by the
+    /// Analyze pass. Entry 0 is the function body itself.
+    loops: Vec<LoopInfo>,
+    /// The innermost loop being walked, and the number of the next one.
+    cur_loop: usize,
+    next_loop: usize,
+    /// v4.12.3: type parameter names of every generic function.
+    fn_tparams: HashMap<String, Vec<String>>,
+    /// v4.12.3: loans of the variable being assigned, set aside while
+    /// the new value is checked: `r = id(r)` still borrows what the old
+    /// `r` borrowed.
+    replaced: Vec<Loan>,
+    /// v4.12.3: the code being walked is behind a `return`, `break` or
+    /// `continue`, so its state does not reach the next merge.
+    diverged: bool,
+    /// v4.12.3: one entry per enclosing loop (Check pass).
+    loop_exits: Vec<LoopExits>,
 }
 
 fn stmt_line(stmt: &Stmt) -> Option<usize> {
@@ -341,6 +402,17 @@ impl<'a> BChecker<'a> {
                 traits.insert(name.clone(), methods.clone());
             }
         }
+        let mut fn_tparams = HashMap::new();
+        for item in &prog.items {
+            if let Item::Fn(f) = item {
+                if !f.type_params.is_empty() {
+                    fn_tparams.insert(
+                        f.name.clone(),
+                        crate::ast::type_param_names(&f.type_params),
+                    );
+                }
+            }
+        }
         BChecker {
             prog,
             info,
@@ -356,12 +428,17 @@ impl<'a> BChecker<'a> {
             cur_line: 1,
             cur_fn: String::new(),
             cur_file: None,
-            last_use: HashMap::new(),
-            guard_vars: HashSet::new(),
+            uses: HashMap::new(),
             loans: Vec::new(),
             next_loan: 0,
             loan_floor: 0,
-            loop_stack: Vec::new(),
+            loops: Vec::new(),
+            cur_loop: 0,
+            next_loop: 1,
+            fn_tparams,
+            replaced: Vec::new(),
+            diverged: false,
+            loop_exits: Vec::new(),
         }
     }
 
@@ -382,18 +459,17 @@ impl<'a> BChecker<'a> {
         Ok(())
     }
 
-    /// Check one function: first a use-analysis pass (computes `last_use`
-    /// for every variable), then the enforcement pass. Both passes walk
+    /// Check one function: first a use-analysis pass (records `uses`
+    /// of every variable), then the enforcement pass. Both passes walk
     /// the function in exactly the same order, so variable ids and
     /// statement sequence numbers line up.
     fn check_fn(&mut self, f: &FnItem) -> Result<(), BorrowError> {
-        self.last_use = HashMap::new();
+        self.uses = HashMap::new();
+        self.loops = vec![LoopInfo { depth: 2, ..LoopInfo::default() }];
         self.reset_fn(f);
         self.mode = Mode::Analyze;
         self.walk_fn_body(f)?;
-        let last_use = std::mem::take(&mut self.last_use);
         self.reset_fn(f);
-        self.last_use = last_use;
         self.mode = Mode::Check;
         self.walk_fn_body(f)
     }
@@ -419,8 +495,11 @@ impl<'a> BChecker<'a> {
         self.loans = Vec::new();
         self.next_loan = 0;
         self.loan_floor = 0;
-        self.guard_vars = HashSet::new();
-        self.loop_stack = Vec::new();
+        self.cur_loop = 0;
+        self.next_loop = 1;
+        self.replaced = Vec::new();
+        self.diverged = false;
+        self.loop_exits = Vec::new();
     }
 
     /// Walk a function body, mirroring the type checker's scope
@@ -446,7 +525,8 @@ impl<'a> BChecker<'a> {
                     state.borrow_of =
                         vec![Origin::Local(id, vec![PathElem::Deref])];
                 } else if contains_ref(&state.ty) {
-                    state.borrow_of = vec![Origin::Local(id, vec![])];
+                    state.borrow_of =
+                        vec![Origin::Local(id, vec![PathElem::Deref])];
                 }
             }
         }
@@ -483,6 +563,7 @@ impl<'a> BChecker<'a> {
                 no_move: false,
                 capture: false,
                 borrow_of,
+                in_loop: self.cur_loop,
             },
         );
         id
@@ -490,7 +571,11 @@ impl<'a> BChecker<'a> {
 
     fn bind(&mut self, name: &str, id: VarId) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), id);
+            // A shadowed variable lives on until its scope ends: keep
+            // it there under a name no source can look up.
+            if let Some(old) = scope.insert(name.to_string(), id) {
+                scope.insert(format!("{name}#{old}"), old);
+            }
         }
     }
 
@@ -538,38 +623,91 @@ impl<'a> BChecker<'a> {
 
     // ---------- liveness ----------
 
-    /// Record a use of a variable (Analyze pass only). The use counts
-    /// towards the enclosing loops too, so a use inside a loop body keeps
-    /// the variable live until the end of the loop.
+    /// Record a use of a variable (Analyze pass only).
     fn record_use(&mut self, id: VarId) {
+        self.record(id, false);
+    }
+
+    fn record(&mut self, id: VarId, replaces: bool) {
         if self.mode != Mode::Analyze {
             return;
         }
-        let entry = self.last_use.entry(id).or_insert(0);
-        if self.seq > *entry {
-            *entry = self.seq;
-        }
-        if let Some(ctx) = self.loop_stack.last_mut() {
-            ctx.insert(id);
+        let (seq, in_loop) = (self.seq, self.cur_loop);
+        self.uses.entry(id).or_default().push(Use { seq, in_loop, replaces });
+    }
+
+    /// v4.12.3: may the value `var` holds now still be read by the code
+    /// from sequence number `from` on? A read counts, unless the variable
+    /// is given a new value first. At the end of a loop body the code
+    /// goes on both at the loop's start and after it.
+    fn is_live(&self, var: VarId, from: usize) -> bool {
+        let Some(uses) = self.uses.get(&var) else {
+            return false;
+        };
+        let home = self.vars.get(&var).map_or(0, |v| v.in_loop);
+        let mut from = from;
+        let mut l = self.cur_loop;
+        loop {
+            match self.scan_uses(uses, l, from) {
+                Some(live) => return live,
+                // A variable of the loop body itself is a new one every
+                // time round.
+                None if l == home || l == 0 => return false,
+                None => {}
+            }
+            if self.scan_uses(uses, l, 0) == Some(true) {
+                return true;
+            }
+            from = self.loops[l].end;
+            l = self.loops[l].parent;
         }
     }
 
+    /// The first thing that happens to a variable inside loop `l` from
+    /// `from` on: `Some(true)` a read, `Some(false)` a new value, `None`
+    /// neither.
+    fn scan_uses(&self, uses: &[Use], l: usize, from: usize) -> Option<bool> {
+        for u in uses {
+            if u.seq < from {
+                continue;
+            }
+            if !u.replaces {
+                if self.loop_within(u.in_loop, l) {
+                    return Some(true);
+                }
+            } else if u.in_loop == l
+                && !self.loops[l].jumps.iter().any(|j| *j >= from && *j <= u.seq)
+            {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    /// Is loop `inner` the loop `outer`, or somewhere inside it?
+    fn loop_within(&self, inner: usize, outer: usize) -> bool {
+        let mut l = inner;
+        while l > outer {
+            l = self.loops[l].parent;
+        }
+        l == outer
+    }
+
     /// Drop every loan whose holder is no longer live at the current
-    /// statement (its last use is behind us, or it was never used), and
-    /// every transient loan from a previous statement. Runs at the start
-    /// of each statement, in the Check pass only.
+    /// statement, and every transient loan from a previous statement.
+    /// Runs at the start of each statement, in the Check pass only.
     fn kill_dead_loans(&mut self) {
         if self.mode != Mode::Check {
             return;
         }
-        let seq = self.seq;
         let floor = self.loan_floor;
-        let last_use = &self.last_use;
-        self.loans.retain(|loan| match loan.borrower {
-            Borrower::Var(v) => last_use.get(&v).map_or(false, |&lu| lu >= seq),
+        let mut loans = std::mem::take(&mut self.loans);
+        loans.retain(|loan| match loan.borrower {
+            Borrower::Var(v) => self.is_live(v, self.seq),
             Borrower::Transient => loan.born < floor,
             Borrower::Escaped => true,
         });
+        self.loans = loans;
     }
 
     /// v4.12.1: end the transient loans created since `mark` (a value of
@@ -584,51 +722,217 @@ impl<'a> BChecker<'a> {
         taken
     }
 
-    /// Snapshot of the moved-state of every variable: (moved, the
-    /// line it was moved at). v1.1 (DOGFOOD item 1): `if`/`match`
-    /// are flow-sensitive — each branch starts from the state
-    /// before the branch, so a move in one branch does not poison
-    /// a use in the other.
-    fn snapshot_moved(&self) -> HashMap<VarId, (bool, usize)> {
-        self.vars
-            .iter()
-            .map(|(id, v)| (*id, (v.moved, v.moved_line)))
-            .collect()
+    /// v1.1 (DOGFOOD item 1): `if`/`match` are flow-sensitive: each
+    /// branch starts from the state before the branch, so a move in one
+    /// branch does not poison a use in the other. v4.12.3: the same
+    /// holds for loans and origins.
+    fn flow_state(&self) -> FlowState {
+        FlowState {
+            loans: self.loans.clone(),
+            vars: self
+                .vars
+                .iter()
+                .map(|(id, v)| {
+                    (*id, (v.moved, v.moved_line, v.borrow_of.clone()))
+                })
+                .collect(),
+        }
     }
 
-    fn restore_moved(&mut self, snap: &HashMap<VarId, (bool, usize)>) {
-        for (id, (moved, line)) in snap {
+    fn set_flow_state(&mut self, st: &FlowState) {
+        self.loans = st.loans.clone();
+        for (id, (moved, line, origins)) in &st.vars {
             if let Some(v) = self.vars.get_mut(id) {
                 v.moved = *moved;
                 v.moved_line = *line;
+                v.borrow_of = origins.clone();
             }
         }
     }
 
-    /// Join the moved-states after a branch: a variable is moved
-    /// after the merge when it was moved before the branch or in
-    /// ANY branch — a maybe-moved value counts as moved, like
-    /// Rust, so a use after the `if`/`match` still errors. The
-    /// reported move line is the earliest one.
-    fn join_moved(
+    /// Unite `from` into `into`: a variable is moved when it was moved on
+    /// ANY path (a maybe-moved value counts as moved, like Rust; the
+    /// reported line is the earliest one), and a loan or an origin of any
+    /// path may still be held. Loans of scopes that are already closed
+    /// (`break` jumps out of them) are left behind. True if `into` grew.
+    fn unite_flow(&self, into: &mut FlowState, from: &FlowState) -> bool {
+        let depth = self.scopes.len();
+        let open = |id: &VarId| {
+            self.vars.get(id).map_or(false, |v| v.depth <= depth)
+        };
+        let mut grew = false;
+        for l in &from.loans {
+            if !open(&l.root)
+                || l.borrower_as_var().map_or(false, |b| !open(&b))
+                || into.loans.iter().any(|o| o.same(l))
+            {
+                continue;
+            }
+            grew = grew || !matches!(l.borrower, Borrower::Transient);
+            into.loans.push(l.clone());
+        }
+        for (id, (moved, line, origins)) in &from.vars {
+            if !open(id) {
+                continue;
+            }
+            let Some(e) = into.vars.get_mut(id) else {
+                continue;
+            };
+            if *moved && (!e.0 || *line < e.1) {
+                grew = grew || !e.0;
+                e.0 = true;
+                e.1 = *line;
+            }
+            for o in origins {
+                if !e.2.contains(o) {
+                    e.2.push(o.clone());
+                    grew = true;
+                }
+            }
+        }
+        grew
+    }
+
+    /// The state after an `if`/`match`: `outs` holds the end of every
+    /// branch and whether it diverged. A branch that left by `return`,
+    /// `break` or `continue` keeps its moves (as before v4.12.3) but not
+    /// its loans, unless every branch left. A variable moved before and
+    /// assigned again in every branch is live again.
+    fn join_flow(&mut self, before: &FlowState, outs: Vec<(FlowState, bool)>) {
+        let all_left = outs.iter().all(|(_, d)| *d);
+        let mut joined = FlowState {
+            loans: Vec::new(),
+            vars: before
+                .vars
+                .keys()
+                .map(|id| (*id, (false, 0, Vec::new())))
+                .collect(),
+        };
+        for (mut st, left) in outs {
+            if left && !all_left {
+                st.loans.clear();
+                for v in st.vars.values_mut() {
+                    v.2.clear();
+                }
+            }
+            self.unite_flow(&mut joined, &st);
+        }
+        self.set_flow_state(&joined);
+        self.diverged = all_left;
+    }
+
+    /// v4.12.3: a loop body runs again after its own end, so what the end
+    /// (or a `continue`) leaves borrowed or moved is there at its start.
+    /// Walk it until that adds nothing. `cond` is the `while` condition;
+    /// `endless` is a `loop`, which only ends by `break`.
+    fn check_loop_body(
         &mut self,
-        before: &HashMap<VarId, (bool, usize)>,
-        branches: &[HashMap<VarId, (bool, usize)>],
-    ) {
-        for (id, (was_moved, was_line)) in before {
-            let mut moved = *was_moved;
-            let mut line = *was_line;
-            for b in branches {
-                if let Some((bm, bl)) = b.get(id) {
-                    if *bm && (!moved || *bl < line) {
-                        moved = true;
-                        line = *bl;
+        cond: Option<&Expr>,
+        body: &[Stmt],
+        endless: bool,
+    ) -> Result<(), BorrowError> {
+        let outer_left = self.diverged;
+        let (seq, next_var, next_loop) =
+            (self.seq, self.next_var, self.next_loop);
+        let mut slice_moves: Vec<(VarId, usize)> = Vec::new();
+        let mut head = self.flow_state();
+        let mut rounds = 0;
+        loop {
+            self.diverged = false;
+            self.loop_exits.push(LoopExits::default());
+            if let Some(c) = cond {
+                let mark = self.next_loan;
+                self.check_expr(c, Ctx::Read, Dest::Transient)?;
+                self.take_transient_since(mark);
+            }
+            if self.mode == Mode::Analyze {
+                self.loops[self.cur_loop].depth = self.scopes.len() + 1;
+            }
+            self.check_block(body, Dest::Transient, None)?;
+            let exits = self.loop_exits.pop().unwrap_or_default();
+            if self.mode != Mode::Check {
+                break;
+            }
+            let mut next = head.clone();
+            let mut grew = false;
+            let mut exits = exits;
+            if !self.diverged {
+                let mut end = self.flow_state();
+                self.forgive_slices(&head, &mut end, &mut slice_moves);
+                grew = self.unite_flow(&mut next, &end);
+            }
+            for st in &mut exits.continues {
+                self.forgive_slices(&head, st, &mut slice_moves);
+                grew = self.unite_flow(&mut next, st) || grew;
+            }
+            rounds += 1;
+            if grew && rounds < MAX_LOOP_ROUNDS {
+                self.set_flow_state(&next);
+                head = next;
+                self.seq = seq;
+                self.next_var = next_var;
+                self.next_loop = next_loop;
+                continue;
+            }
+            // After the loop: every `break`, and the head too unless the
+            // loop is endless.
+            let mut out: Option<FlowState> =
+                if endless && !exits.breaks.is_empty() { None } else { Some(next) };
+            for st in exits.breaks {
+                match &mut out {
+                    Some(o) => {
+                        self.unite_flow(o, &st);
+                    }
+                    None => {
+                        let mut o = FlowState {
+                            loans: Vec::new(),
+                            vars: head
+                                .vars
+                                .iter()
+                                .map(|(id, _)| (*id, (false, 0, Vec::new())))
+                                .collect(),
+                        };
+                        self.unite_flow(&mut o, &st);
+                        out = Some(o);
                     }
                 }
             }
-            if let Some(v) = self.vars.get_mut(id) {
-                v.moved = moved;
-                v.moved_line = line;
+            if let Some(mut o) = out {
+                for (id, line) in slice_moves {
+                    if let Some(v) = o.vars.get_mut(&id) {
+                        if !v.0 {
+                            v.0 = true;
+                            v.1 = line;
+                        }
+                    }
+                }
+                self.set_flow_state(&o);
+            }
+            break;
+        }
+        self.diverged = outer_left;
+        Ok(())
+    }
+
+    /// A slice moved in a loop body may be moved again the next time
+    /// round, as before v4.12.3: every consumer gets its own box, so
+    /// nothing is freed twice. It still counts as moved after the loop.
+    fn forgive_slices(
+        &self,
+        head: &FlowState,
+        st: &mut FlowState,
+        moves: &mut Vec<(VarId, usize)>,
+    ) {
+        for (id, v) in st.vars.iter_mut() {
+            let slice = self.vars.get(id).map_or(false, |x| {
+                matches!(&x.ty, Ty::Ref { mutable: false, inner }
+                    if matches!(inner.as_ref(), Ty::Slice(_)))
+            });
+            if v.0 && slice && !head.vars.get(id).map_or(true, |h| h.0) {
+                if !moves.iter().any(|(m, _)| m == id) {
+                    moves.push((*id, v.1));
+                }
+                v.0 = false;
             }
         }
     }
@@ -637,6 +941,15 @@ impl<'a> BChecker<'a> {
     /// place dies with this scope while its holder lives on is an error
     /// ("borrowed value does not live long enough"); loans that die with
     /// the scope are dropped.
+    /// Whether a value of type `ty` keeps something borrowed.
+    fn carries_borrow(&self, ty: &Ty) -> bool {
+        contains_ref(ty) || holds_guard(self.info, ty)
+    }
+
+    fn is_guard(&self, id: VarId) -> bool {
+        self.vars.get(&id).map_or(false, |v| holds_guard(self.info, &v.ty))
+    }
+
     fn pop_scope(&mut self) -> Result<(), BorrowError> {
         let scope_depth = self.scopes.len();
         let dying: HashSet<VarId> = self
@@ -667,16 +980,12 @@ impl<'a> BChecker<'a> {
         if self.mode == Mode::Analyze {
             // v1.2: a guard variable's loan must survive until its
             // scope ends (the IR unlocks a guard at scope end, not
-            // at its last use). Extend its last use to the current
-            // statement, so `kill_dead_loans` keeps the loan alive
-            // through the rest of the scope.
+            // at its last use). Record one more use here, so
+            // `kill_dead_loans` keeps the loan alive through the
+            // rest of the scope.
             for v in &dying {
-                if self.guard_vars.contains(v) {
-                    let seq = self.seq;
-                    self.last_use
-                        .entry(*v)
-                        .and_modify(|lu| *lu = (*lu).max(seq))
-                        .or_insert(seq);
+                if self.is_guard(*v) {
+                    self.record_use(*v);
                 }
             }
         }
@@ -1106,6 +1415,15 @@ impl<'a> BChecker<'a> {
                         }
                     }
                     if let Some(sig) = self.info.fns.get(name) {
+                        // v4.12.3: `id(&x)` with `fn id<T>(x: T) -> T`
+                        // is a `&i64`, not a `T`.
+                        if let Some(tps) = self.fn_tparams.get(name) {
+                            let mut binds = HashMap::new();
+                            for ((_, p), a) in sig.params.iter().zip(args) {
+                                bind_tparams(p, &self.expr_ty(a), tps, &mut binds);
+                            }
+                            return crate::typecheck::subst_ty(&sig.ret, &binds);
+                        }
                         return sig.ret.clone();
                     }
                 }
@@ -2163,6 +2481,22 @@ impl<'a> BChecker<'a> {
                 }
             }
         }
+        // v4.12.3: a borrow of a value that holds references gives access
+        // to them: the new holder keeps their borrows alive too.
+        for (root, _) in &res.roots {
+            for loan in &self.loans {
+                if !loan.freeze
+                    && loan.born != born
+                    && loan.borrower_as_var() == Some(*root)
+                    && borrower != Borrower::Var(*root)
+                {
+                    let mut l = loan.clone();
+                    l.borrower = borrower;
+                    l.born = born;
+                    extra_freezes.push(l);
+                }
+            }
+        }
         self.loans.extend(extra_freezes);
         Ok(())
     }
@@ -2177,31 +2511,245 @@ impl<'a> BChecker<'a> {
             Dest::Transient => Borrower::Transient,
             Dest::Escaped => Borrower::Escaped,
         };
-        if copy {
-            if let Dest::Var(_) | Dest::Escaped = dest {
-                let mut dupes: Vec<Loan> = Vec::new();
-                let born = self.next_loan;
-                self.next_loan += 1;
-                for loan in &self.loans {
-                    if loan.borrower_as_var() == Some(from) {
-                        let mut l = loan.clone();
-                        l.borrower = borrower;
-                        l.born = born;
-                        dupes.push(l);
-                    }
-                }
-                self.loans.extend(dupes);
+        let born = self.next_loan;
+        self.next_loan += 1;
+        let mut dupes: Vec<Loan> = Vec::new();
+        for loan in self.loans.iter().chain(self.replaced.iter()) {
+            if loan.borrower_as_var() == Some(from) {
+                let mut l = loan.clone();
+                l.borrower = borrower;
+                l.born = born;
+                dupes.push(l);
             }
-        } else {
-            let born = self.next_loan;
-            self.next_loan += 1;
-            for loan in &mut self.loans {
-                if loan.borrower_as_var() == Some(from) {
-                    loan.borrower = borrower;
-                    loan.born = born;
+        }
+        if !copy {
+            self.kill_loans_of(from);
+        }
+        self.loans.extend(dupes);
+    }
+
+    /// v4.12.3: the value just checked was built from the values whose
+    /// borrows were created since `mark` (call arguments, say), and it
+    /// may hold any of them: `dest` holds them too.
+    fn adopt(&mut self, mark: usize, dest: Dest) {
+        let borrower = match dest {
+            Dest::Var(v) => Borrower::Var(v),
+            Dest::Transient => return,
+            Dest::Escaped => Borrower::Escaped,
+        };
+        let taken: Vec<Loan> = self
+            .loans
+            .iter()
+            .filter(|l| {
+                l.born >= mark && matches!(l.borrower, Borrower::Transient)
+            })
+            .cloned()
+            .collect();
+        for mut l in taken {
+            if l.root == loan_holder(borrower) {
+                continue;
+            }
+            l.borrower = borrower;
+            if !self.loans.iter().any(|o| o.same(&l)) {
+                self.loans.push(l);
+            }
+        }
+    }
+
+    /// v4.12.3: the bindings of the innermost scope hold parts of a
+    /// matched value: they hold its borrows.
+    fn lend_to_bindings(&mut self, from: Option<VarId>, scrut: &[Loan]) {
+        let mut ids: Vec<VarId> = self
+            .scopes
+            .last()
+            .map(|s| s.values().copied().collect())
+            .unwrap_or_default();
+        ids.sort();
+        for id in ids {
+            if !self.vars.get(&id).map_or(false, |v| self.carries_borrow(&v.ty)) {
+                continue;
+            }
+            if let Some(f) = from {
+                self.transfer_loans(f, Dest::Var(id), true);
+            }
+            for l in scrut {
+                let mut l = l.clone();
+                l.borrower = Borrower::Var(id);
+                self.loans.push(l);
+            }
+        }
+    }
+
+    /// v4.12.3: the variable a place expression starts from, whatever is
+    /// dereferenced on the way; a method such as `v.pop()` takes its
+    /// result out of the receiver.
+    fn base_var(&self, e: &Expr) -> Option<VarId> {
+        match e {
+            Expr::Ident(name) => self.lookup_var(name),
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                self.base_var(base)
+            }
+            Expr::Unary {
+                op: UnOp::Deref | UnOp::Ref | UnOp::RefMut,
+                expr,
+            } => self.base_var(expr),
+            Expr::Call { callee, .. } => match callee.as_ref() {
+                Expr::Field { base, .. } => self.base_var(base),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// v4.12.3: values with these `origins`, whose borrows were created
+    /// since `mark`, are stored somewhere reachable from the variable
+    /// `first` or from the places `into`. Whoever may own that slot now
+    /// holds the borrows: `first` itself and, through a `&mut`, the
+    /// variables it points into. Behind a reference parameter the slot
+    /// belongs to the caller, so the borrow never ends.
+    fn store_into(
+        &mut self,
+        first: Option<VarId>,
+        into: &[Origin],
+        mark: usize,
+        origins: &[Origin],
+    ) -> Result<(), BorrowError> {
+        let mut holders: Vec<VarId> = first.into_iter().collect();
+        for o in into {
+            if let Origin::Local(r, _) = o {
+                if !holders.contains(r) {
+                    holders.push(*r);
                 }
             }
         }
+        let mut i = 0;
+        while i < holders.len() {
+            if let Some(v) = self.vars.get(&holders[i]) {
+                if contains_mut_ref(&v.ty) {
+                    for o in &v.borrow_of {
+                        if let Origin::Local(r, _) = o {
+                            if !holders.contains(r) {
+                                holders.push(*r);
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        let stored: Vec<Loan> = self
+            .loans
+            .iter()
+            .filter(|l| {
+                l.born >= mark
+                    && !l.borrower_as_var().map_or(false, |b| !holders.contains(&b))
+            })
+            .cloned()
+            .collect();
+        for h in holders {
+            let Some(state) = self.vars.get(&h) else {
+                continue;
+            };
+            if !contains_ref(&state.ty) {
+                continue;
+            }
+            let depth = state.depth;
+            let outside = depth == 1 && contains_mut_ref(&state.ty);
+            self.check_origins_store(origins, depth)?;
+            if outside {
+                for o in origins {
+                    if let Origin::Local(r, p) = o {
+                        if self.owned_by_fn(*r, p) {
+                            let name = self
+                                .vars
+                                .get(r)
+                                .map(|v| v.name.clone())
+                                .unwrap_or_default();
+                            return self.err(format!(
+                                "borrowed value `{name}` does not live long enough"
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(state) = self.vars.get_mut(&h) {
+                for o in origins {
+                    if !state.borrow_of.contains(o)
+                        && !matches!(o, Origin::Local(r, _) if *r == h)
+                    {
+                        state.borrow_of.push(o.clone());
+                    }
+                }
+            }
+            let borrower = if outside {
+                Borrower::Escaped
+            } else {
+                Borrower::Var(h)
+            };
+            for l in &stored {
+                if l.root == h {
+                    continue;
+                }
+                let mut l = l.clone();
+                l.borrower = borrower;
+                if !self.loans.iter().any(|o| o.same(&l)) {
+                    self.loans.push(l);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// v4.12.3: storage the function itself owns: a local, or a parameter
+    /// passed by value (its own slot, not what it refers to).
+    fn owned_by_fn(&self, root: VarId, path: &[PathElem]) -> bool {
+        match self.vars.get(&root) {
+            Some(v) => {
+                v.depth > 1
+                    || !(matches!(v.ty, Ty::Ref { .. } | Ty::RawPtr { .. })
+                        || matches!(path.first(), Some(PathElem::Deref))
+                            && contains_ref(&v.ty))
+            }
+            None => false,
+        }
+    }
+
+    /// v4.12.3: a call with a `&mut` argument that can reach references
+    /// may store any other argument there: `put(&mut v, &x)`.
+    fn store_args(
+        &mut self,
+        args: &[&Expr],
+        mark: usize,
+    ) -> Result<(), BorrowError> {
+        if self.mode != Mode::Check || args.len() < 2 {
+            return Ok(());
+        }
+        let tys: Vec<Ty> = args.iter().map(|a| self.expr_ty(a)).collect();
+        for i in 0..args.len() {
+            let Ty::Ref { mutable: true, inner } = &tys[i] else {
+                continue;
+            };
+            if !contains_ref(inner) {
+                continue;
+            }
+            let mut origins: Vec<Origin> = Vec::new();
+            let mut any = false;
+            for j in 0..args.len() {
+                if j != i && contains_ref(&tys[j]) {
+                    any = true;
+                    for o in self.expr_borrow_of(args[j]) {
+                        if !origins.contains(&o) {
+                            origins.push(o);
+                        }
+                    }
+                }
+            }
+            if any {
+                let into = self.expr_borrow_of(args[i]);
+                self.store_into(self.base_var(args[i]), &into, mark, &origins)?;
+            }
+        }
+        Ok(())
     }
 
     /// Drop every loan held by `var` (its old value is replaced).
@@ -2224,11 +2772,11 @@ impl<'a> BChecker<'a> {
             | Expr::Char(_)
             | Expr::Bool(_) => vec![],
             Expr::Ident(name) => match self.lookup_var(name) {
-                Some(id) => self
-                    .vars
-                    .get(&id)
-                    .map(|v| v.borrow_of.clone())
-                    .unwrap_or(vec![Origin::Unknown]),
+                Some(id) => match self.vars.get(&id) {
+                    Some(v) if self.holds_no_borrow(&v.ty) => vec![],
+                    Some(v) => v.borrow_of.clone(),
+                    None => vec![Origin::Unknown],
+                },
                 None => vec![], // a const: borrows nothing local
             },
             Expr::Tuple(elems) | Expr::Array(elems) => {
@@ -2358,6 +2906,10 @@ impl<'a> BChecker<'a> {
                 }
                 let mut origins: Vec<Origin> = Vec::new();
                 let mut saw_ref_arg = false;
+                if let Some(recv) = self.receiver_borrow(callee) {
+                    saw_ref_arg = true;
+                    origins = self.expr_borrow_of(&recv);
+                }
                 for arg in args {
                     if contains_ref(&self.expr_ty(arg)) {
                         saw_ref_arg = true;
@@ -2375,7 +2927,12 @@ impl<'a> BChecker<'a> {
                 }
             }
             Expr::Index { base, .. } | Expr::Field { base, .. } => {
-                self.expr_borrow_of(base)
+                let origins = self.expr_borrow_of(base);
+                // v4.12.3: a number read out of `*v` does not borrow `v`.
+                if !origins.is_empty() && self.holds_no_borrow(&self.expr_ty(e)) {
+                    return vec![];
+                }
+                origins
             }
             Expr::Struct { fields, .. } => union_origins(
                 fields.iter().map(|(_, v)| self.expr_borrow_of(v)),
@@ -2416,6 +2973,25 @@ impl<'a> BChecker<'a> {
             // v4.11: a closure value borrows nothing (captures
             // are owned by its environment).
             Expr::Closure { .. } => vec![],
+        }
+    }
+
+    /// v4.12.3: what a method's result may borrow from its receiver:
+    /// `&recv` for `&self` / `&mut self`, the receiver itself when it is
+    /// passed (or, for `v.pop()`, emptied) by value.
+    fn receiver_borrow(&self, callee: &Expr) -> Option<Expr> {
+        let Expr::Field { base, name } = callee else {
+            return None;
+        };
+        match self.resolve_trait_call(base, name) {
+            Some((_, kind, _)) if kind != SelfKind::ByValue => {
+                Some(Expr::Unary {
+                    op: UnOp::Ref,
+                    expr: Box::new(self.receiver_place(base)),
+                })
+            }
+            _ if contains_ref(&self.expr_ty(base)) => Some((**base).clone()),
+            _ => None,
         }
     }
 
@@ -2559,9 +3135,12 @@ impl<'a> BChecker<'a> {
                     return Ok(());
                 }
                 if let Expr::Ident(name) = callee.as_ref() {
-                    if matches!(name.as_str(), "println!" | "print!" | "panic!" | "String::from" | "vec!" | "assert!" | "assert_eq!" | "std::process::run_capture") {
+                    if matches!(name.as_str(), "println!" | "print!" | "panic!" | "String::from" | "assert!" | "assert_eq!" | "std::process::run_capture") {
                         return Ok(());
                     }
+                }
+                if let Some(recv) = self.receiver_borrow(callee) {
+                    self.check_escaped_value(&recv, max_depth, ctx)?;
                 }
                 for arg in args {
                     if contains_ref(&self.expr_ty(arg)) {
@@ -2631,7 +3210,7 @@ impl<'a> BChecker<'a> {
                         }
                     });
                 }
-                Origin::Local(root, _) => {
+                Origin::Local(root, path) => {
                     if let Some(state) = self.vars.get(root) {
                         // v4.11: a reference to a capture would
                         // dangle when the closure environment is
@@ -2657,10 +3236,18 @@ impl<'a> BChecker<'a> {
                                 state.name
                             ));
                         }
-                        if state.depth > max_depth {
+                        if state.depth > max_depth
+                            || ctx == EscapeCtx::Return
+                                && self.owned_by_fn(*root, path)
+                        {
                             return self.err(match ctx {
                                 EscapeCtx::Return => format!(
-                                    "cannot return a reference to local variable `{}`",
+                                    "cannot return a reference to {} `{}`",
+                                    if state.depth > max_depth {
+                                        "local variable"
+                                    } else {
+                                        "parameter"
+                                    },
                                     state.name
                                 ),
                                 EscapeCtx::BlockTail => format!(
@@ -2732,6 +3319,100 @@ fn paths_overlap(a: &[PathElem], b: &[PathElem]) -> bool {
         return !matches!(b[j], PathElem::Deref);
     }
     true
+}
+
+/// v4.12.3: the type arguments of a generic call, from its argument
+/// types. The type checker has accepted the call, so whatever does not
+/// line up here (an array passed as a slice, say) is skipped.
+fn bind_tparams(
+    pat: &Ty,
+    ty: &Ty,
+    tparams: &[String],
+    binds: &mut HashMap<String, Ty>,
+) {
+    match (pat, ty) {
+        (Ty::Named(p, args), _) if args.is_empty() && tparams.contains(p) => {
+            if *ty != Ty::Error && !binds.contains_key(p) {
+                binds.insert(p.clone(), ty.clone());
+            }
+        }
+        (Ty::Named(p, pa), Ty::Named(c, ca)) if p == c => {
+            for (x, y) in pa.iter().zip(ca) {
+                bind_tparams(x, y, tparams, binds);
+            }
+        }
+        (Ty::Tuple(pa), Ty::Tuple(ca)) => {
+            for (x, y) in pa.iter().zip(ca) {
+                bind_tparams(x, y, tparams, binds);
+            }
+        }
+        (Ty::Fn(pa, pr), Ty::Fn(ca, cr)) => {
+            for (x, y) in pa.iter().zip(ca) {
+                bind_tparams(x, y, tparams, binds);
+            }
+            bind_tparams(pr, cr, tparams, binds);
+        }
+        (Ty::Ref { inner: x, .. }, Ty::Ref { inner: y, .. })
+        | (Ty::Box(x), Ty::Box(y))
+        | (Ty::Range(x), Ty::Range(y))
+        | (
+            Ty::Vec(x) | Ty::Slice(x) | Ty::Array(x, _),
+            Ty::Vec(y) | Ty::Slice(y) | Ty::Array(y, _),
+        ) => bind_tparams(x, y, tparams, binds),
+        _ => {}
+    }
+}
+
+/// v4.12.3: a `&mut` anywhere in the type: writing through it reaches
+/// storage the value does not own.
+fn contains_mut_ref(ty: &Ty) -> bool {
+    match ty {
+        Ty::Ref { mutable: true, .. } => true,
+        Ty::Ref { inner, .. }
+        | Ty::Array(inner, _)
+        | Ty::Slice(inner)
+        | Ty::Vec(inner)
+        | Ty::Box(inner) => contains_mut_ref(inner),
+        Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter().any(contains_mut_ref),
+        _ => false,
+    }
+}
+
+/// v4.12.3: a lock guard anywhere in a value of the type. The guard
+/// unlocks when the value is dropped, so the value is in use, and the
+/// mutex borrowed, until then.
+fn holds_guard(info: &ProgramInfo, ty: &Ty) -> bool {
+    fn walk<'t>(info: &'t ProgramInfo, ty: &'t Ty, seen: &mut Vec<&'t str>) -> bool {
+        match ty {
+            Ty::Array(t, _) | Ty::Slice(t) | Ty::Vec(t) | Ty::Box(t) => walk(info, t, seen),
+            Ty::Tuple(ts) => ts.iter().any(|t| walk(info, t, seen)),
+            Ty::Named(n, ts) => {
+                if n == "MutexGuard" || ts.iter().any(|t| walk(info, t, seen)) {
+                    return true;
+                }
+                if seen.contains(&n.as_str()) {
+                    return false;
+                }
+                seen.push(n);
+                info.structs
+                    .get(n)
+                    .map_or(false, |fs| fs.iter().any(|(_, t)| walk(info, t, seen)))
+                    || info.enums.get(n).map_or(false, |vs| {
+                        vs.iter().any(|(_, ts)| ts.iter().any(|t| walk(info, t, seen)))
+                    })
+            }
+            _ => false,
+        }
+    }
+    walk(info, ty, &mut Vec::new())
+}
+
+/// The variable a loan is held by, or an id no variable has.
+fn loan_holder(b: Borrower) -> VarId {
+    match b {
+        Borrower::Var(v) => v,
+        _ => VarId::MAX,
+    }
 }
 
 fn union_origins<I>(iters: I) -> Vec<Origin>
@@ -2938,7 +3619,22 @@ impl<'a> BChecker<'a> {
                         state.borrow_of = origins.clone();
                     }
                 }
-                self.check_expr(value, Ctx::Move, Dest::Transient)?;
+                // v4.12.3: every name that holds a reference holds the
+                // borrows of the whole value.
+                let refs: Vec<VarId> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.vars.get(id).map_or(false, |v| {
+                            contains_ref(&v.ty) || holds_guard(self.info, &v.ty)
+                        })
+                    })
+                    .collect();
+                let dest = refs.first().map_or(Dest::Transient, |v| Dest::Var(*v));
+                self.check_expr(value, Ctx::Move, dest)?;
+                for id in refs.iter().skip(1) {
+                    self.transfer_loans(refs[0], Dest::Var(*id), true);
+                }
                 for (name, id) in names.iter().zip(ids.iter()) {
                     self.bind(name, *id);
                 }
@@ -2951,9 +3647,29 @@ impl<'a> BChecker<'a> {
                     self.check_escaped_value(e, 1, EscapeCtx::Return)?;
                     self.check_expr(e, Ctx::Move, Dest::Transient)?;
                 }
+                self.diverged = true;
                 Ok(())
             }
-            Stmt::Break | Stmt::Continue => Ok(()),
+            Stmt::Break | Stmt::Continue => {
+                if self.mode == Mode::Analyze {
+                    let seq = self.seq;
+                    self.loops[self.cur_loop].jumps.push(seq);
+                }
+                if self.mode == Mode::Check {
+                    if !self.diverged && !self.loop_exits.is_empty() {
+                        let st = self.flow_state();
+                        if let Some(x) = self.loop_exits.last_mut() {
+                            if matches!(stmt, Stmt::Break) {
+                                x.breaks.push(st);
+                            } else {
+                                x.continues.push(st);
+                            }
+                        }
+                    }
+                    self.diverged = true;
+                }
+                Ok(())
+            }
             Stmt::Expr(e, _, _) => {
                 // An expression statement's value is evaluated and then
                 // dropped: moves still happen, but borrows in it do not
@@ -2981,11 +3697,30 @@ impl<'a> BChecker<'a> {
             AssignOp::Assign => {
                 // Check the target first (and, for a plain variable
                 // target, end its old borrow: the old value is dropped).
+                let kept = self.replaced.len();
                 let dest = self.check_assign_target(target, true)?;
+                let mark = self.next_loan;
                 self.check_expr(value, Ctx::Move, dest)?;
+                self.replaced.truncate(kept);
+                if let Expr::Ident(name) = target {
+                    if let Some(id) = self.lookup_var(name).filter(|id| self.is_guard(*id)) {
+                        self.loans.retain(|l| {
+                            l.born >= mark || l.borrower_as_var() != Some(id)
+                        });
+                    }
+                    self.check_replace(name)?;
+                }
                 if self.mode == Mode::Check {
                     let origins = self.expr_borrow_of(value);
                     self.finish_assign(target, &origins)?;
+                    if !matches!(target, Expr::Ident(_))
+                        && contains_ref(&self.expr_ty(target))
+                    {
+                        // v4.12.3: a slot reached through a `&mut` is
+                        // also a slot of the variable it points into.
+                        let holders = self.base_var(target);
+                        self.store_into(holders, &[], mark, &origins)?;
+                    }
                 }
                 Ok(())
             }
@@ -2998,6 +3733,40 @@ impl<'a> BChecker<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// v4.12.3: `x = value;` once `value` is known: nothing that is read
+    /// later may still borrow the old `x`.
+    fn check_replace(&mut self, name: &str) -> Result<(), BorrowError> {
+        let Some(id) = self.lookup_var(name) else {
+            return Ok(());
+        };
+        if self.mode == Mode::Analyze {
+            // A guard is unlocked here, so its old value counts as used.
+            let guard = self.is_guard(id);
+            let certain = self.scopes.len() == self.loops[self.cur_loop].depth;
+            if guard || certain {
+                self.record(id, !guard);
+            }
+            return Ok(());
+        }
+        let after = self.seq + 1;
+        for loan in &self.loans {
+            if loan.root != id || !paths_overlap(&loan.path, &[]) {
+                continue;
+            }
+            let held = match loan.borrower {
+                Borrower::Var(b) => b != id && self.is_live(b, after),
+                Borrower::Transient => loan.born < self.loan_floor,
+                Borrower::Escaped => true,
+            };
+            if held {
+                return self.err(format!(
+                    "cannot assign to `{name}` because it is borrowed"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Check an assignment target place. `replacing` is true for plain
@@ -3014,22 +3783,20 @@ impl<'a> BChecker<'a> {
                 let Some(id) = self.lookup_var(name) else {
                     return Ok(Dest::Transient);
                 };
-                self.record_use(id);
+                if !replacing {
+                    self.record_use(id);
+                }
                 if self.mode != Mode::Check {
                     return Ok(Dest::Var(id));
                 }
-                for loan in &self.loans {
-                    if loan.root == id && paths_overlap(&loan.path, &[]) {
-                        return self.err(format!(
-                            "cannot assign to `{}` because it is borrowed",
-                            self.vars
-                                .get(&id)
-                                .map(|v| v.name.clone())
-                                .unwrap_or_default()
-                        ));
-                    }
-                }
                 if !replacing {
+                    for loan in &self.loans {
+                        if loan.root == id && paths_overlap(&loan.path, &[]) {
+                            return self.err(format!(
+                                "cannot assign to `{name}` because it is borrowed"
+                            ));
+                        }
+                    }
                     if let Some(state) = self.vars.get(&id) {
                         if state.moved {
                             return self.err(format!(
@@ -3039,7 +3806,15 @@ impl<'a> BChecker<'a> {
                         }
                     }
                 }
-                if replacing {
+                // The guard in `x` stays locked until `x = value;` has
+                // its value: see `check_assign`.
+                if replacing && !self.is_guard(id) {
+                    self.replaced.extend(
+                        self.loans
+                            .iter()
+                            .filter(|l| l.borrower_as_var() == Some(id))
+                            .cloned(),
+                    );
                     self.kill_loans_of(id);
                 }
                 Ok(Dest::Var(id))
@@ -3305,27 +4080,25 @@ impl<'a> BChecker<'a> {
 
     // ---------- loops ----------
 
-    fn enter_loop(&mut self) {
-        self.loop_stack.push(HashSet::new());
+    /// Start walking a loop; returns the loop around it.
+    fn enter_loop(&mut self) -> usize {
+        let l = self.next_loop;
+        self.next_loop += 1;
+        if self.mode == Mode::Analyze {
+            self.loops.push(LoopInfo {
+                parent: self.cur_loop,
+                ..LoopInfo::default()
+            });
+        }
+        std::mem::replace(&mut self.cur_loop, l)
     }
 
-    fn exit_loop(&mut self) {
-        if let Some(used) = self.loop_stack.pop() {
-            if self.mode == Mode::Analyze {
-                // A use inside a loop body may run again on the next
-                // iteration, after a later statement in the same body:
-                // keep the variable live until the end of the loop.
-                for v in &used {
-                    let entry = self.last_use.entry(*v).or_insert(0);
-                    if self.seq > *entry {
-                        *entry = self.seq;
-                    }
-                }
-                if let Some(outer) = self.loop_stack.last_mut() {
-                    outer.extend(used);
-                }
-            }
+    fn exit_loop(&mut self, outer: usize) {
+        self.seq += 1;
+        if self.mode == Mode::Analyze {
+            self.loops[self.cur_loop].end = self.seq;
         }
+        self.cur_loop = outer;
     }
 
     /// Check a `for` iterator: by-value iteration moves a non-`Copy`
@@ -3387,7 +4160,47 @@ impl<'a> BChecker<'a> {
 impl<'a> BChecker<'a> {
     // ---------- expressions ----------
 
+    /// v4.12.3: a value taken out of another one (`f(r)`, `v[i]`, `t.0`,
+    /// `*p`, `v.pop()`, `e?`) and holding a reference holds the borrows
+    /// of what it was taken out of: those of the call's arguments, and
+    /// those of the variable the place starts from.
     fn check_expr(&mut self, e: &Expr, ctx: Ctx, dest: Dest) -> Result<(), BorrowError> {
+        let derived = matches!(
+            e,
+            Expr::Call { .. }
+                | Expr::Index { .. }
+                | Expr::Field { .. }
+                | Expr::Try(_)
+                | Expr::Await(_)
+                | Expr::Unary {
+                    op: UnOp::Deref,
+                    ..
+                }
+        );
+        if !derived
+            || self.mode != Mode::Check
+            || ctx == Ctx::Read
+            || !self.carries_borrow(&self.expr_ty(e))
+        {
+            return self.check_expr_inner(e, ctx, dest);
+        }
+        let mark = self.next_loan;
+        self.check_expr_inner(e, ctx, dest)?;
+        if let Some(from) = self.base_var(e) {
+            if dest != Dest::Var(from) {
+                self.transfer_loans(from, dest, true);
+            }
+        }
+        self.adopt(mark, dest);
+        Ok(())
+    }
+
+    fn check_expr_inner(
+        &mut self,
+        e: &Expr,
+        ctx: Ctx,
+        dest: Dest,
+    ) -> Result<(), BorrowError> {
         match e {
             Expr::Int(_)
             | Expr::Float(_)
@@ -3453,36 +4266,29 @@ impl<'a> BChecker<'a> {
                 self.check_expr(cond, Ctx::Read, Dest::Transient)?;
                 // The condition is a finished value: its borrows end.
                 self.take_transient_since(mark);
-                // v1.1 (DOGFOOD item 1): flow-sensitive moves —
-                // each branch starts from the state before the
-                // `if`, so a move in one branch does not poison a
-                // use in the other. After the merge a maybe-moved
-                // value still counts as moved (see `join_moved`).
-                let before = self.snapshot_moved();
-                let mut branches = Vec::new();
+                let outer_left = self.diverged;
+                let before = self.flow_state();
+                self.diverged = false;
                 if ctx == Ctx::Drop {
                     self.check_block(then_branch, Dest::Transient, None)?;
                 } else {
                     self.check_block(then_branch, dest, Some(ctx))?;
                 }
-                branches.push(self.snapshot_moved());
-                self.restore_moved(&before);
+                let mut outs = vec![(self.flow_state(), self.diverged)];
                 // Only one branch runs: the `else` branch does not see
-                // the loans of the other one.
-                let then_loans = self.take_transient_since(mark);
+                // the other one.
+                self.set_flow_state(&before);
+                self.diverged = false;
                 if let Some(e) = else_branch {
                     if ctx == Ctx::Drop {
                         self.check_expr(e, Ctx::Drop, Dest::Transient)?;
                     } else {
                         self.check_expr(e, ctx, dest)?;
                     }
-                    branches.push(self.snapshot_moved());
-                } else {
-                    // No `else`: the other path moves nothing.
-                    branches.push(before.clone());
                 }
-                self.loans.extend(then_loans);
-                self.join_moved(&before, &branches);
+                outs.push((self.flow_state(), self.diverged));
+                self.join_flow(&before, outs);
+                self.diverged = self.diverged || outer_left;
                 Ok(())
             }
             Expr::Block(stmts) | Expr::UnsafeBlock(stmts) => {
@@ -3494,18 +4300,15 @@ impl<'a> BChecker<'a> {
                 }
             }
             Expr::Loop(body) => {
-                self.enter_loop();
-                let r = self.check_block(body, Dest::Transient, None);
-                self.exit_loop();
+                let outer = self.enter_loop();
+                let r = self.check_loop_body(None, body, true);
+                self.exit_loop(outer);
                 r
             }
             Expr::While { cond, body } => {
-                self.enter_loop();
-                let mark = self.next_loan;
-                self.check_expr(cond, Ctx::Read, Dest::Transient)?;
-                self.take_transient_since(mark);
-                let r = self.check_block(body, Dest::Transient, None);
-                self.exit_loop();
+                let outer = self.enter_loop();
+                let r = self.check_loop_body(Some(cond), body, false);
+                self.exit_loop(outer);
                 r
             }
             Expr::For { var, iter, body } => {
@@ -3542,7 +4345,7 @@ impl<'a> BChecker<'a> {
                         state.no_move = true;
                     }
                 }
-                self.enter_loop();
+                let outer = self.enter_loop();
                 // Phase 5b: a borrow created by the iterator (`for x
                 // in &v`, or an argument borrow of a call that returns
                 // the iterator) must stay live for the whole loop, not
@@ -3563,10 +4366,17 @@ impl<'a> BChecker<'a> {
                             loan.borrower = Borrower::Var(id);
                         }
                     }
+                    // v4.12.3: `for x in v` over references (or over a
+                    // reference to the collection) keeps `v`'s borrows.
+                    if let Some(from) = self.base_var(iter) {
+                        if contains_ref(&self.expr_ty(iter)) {
+                            self.transfer_loans(from, Dest::Var(id), true);
+                        }
+                    }
                 }
                 self.record_use(id);
-                let r = self.check_block(body, Dest::Transient, None);
-                self.exit_loop();
+                let r = self.check_loop_body(None, body, false);
+                self.exit_loop(outer);
                 let pop = self.pop_scope();
                 r.and(pop)
             }
@@ -3578,23 +4388,30 @@ impl<'a> BChecker<'a> {
                     self.check_match_bindings(scrutinee, arms)?;
                 }
                 let scrut_ty = self.expr_ty(scrutinee);
-                // v1.1 (DOGFOOD item 1): like `if` — each arm
-                // starts from the state before the `match`.
-                let before = self.snapshot_moved();
-                let mut branches = Vec::new();
+                let outer_left = self.diverged;
                 // The scrutinee's borrows last for the whole `match`
-                // when its value holds a reference (the patterns bind
-                // into it). Otherwise a block arm starts without them.
+                // when its value holds a reference or a guard (the
+                // patterns bind into it), except in a `None` arm.
+                // Otherwise a block arm starts without them.
                 let scrut_loans = self.take_transient_since(mark);
-                let scrut_ref = contains_ref(&scrut_ty);
-                let mut arm_loans: Vec<Loan> = Vec::new();
+                let scrut_ref = self.carries_borrow(&scrut_ty);
+                let scrut_var = self.base_var(scrutinee);
+                // v1.1 (DOGFOOD item 1): like `if`, each arm starts from
+                // the state before the `match`.
+                let before = self.flow_state();
+                let mut outs = Vec::new();
                 for arm in arms {
-                    if scrut_ref || !matches!(arm.body, Expr::Block(_)) {
+                    self.set_flow_state(&before);
+                    self.diverged = false;
+                    let none = matches!(&arm.pattern, Pattern::Ident(n) if n == "None");
+                    if (scrut_ref && !none) || !matches!(arm.body, Expr::Block(_)) {
                         self.loans.extend(scrut_loans.iter().cloned());
                     }
-                    self.restore_moved(&before);
                     self.scopes.push(HashMap::new());
                     self.bind_pattern(&arm.pattern, &scrut_ty, &scrut_origins)?;
+                    if self.mode == Mode::Check && scrut_ref {
+                        self.lend_to_bindings(scrut_var, &scrut_loans);
+                    }
                     let r = if ctx == Ctx::Drop {
                         self.check_expr(&arm.body, Ctx::Drop, Dest::Transient)
                     } else {
@@ -3602,12 +4419,12 @@ impl<'a> BChecker<'a> {
                     };
                     let pop = self.pop_scope();
                     r.and(pop)?;
-                    branches.push(self.snapshot_moved());
-                    // Only one arm runs (see `if`).
-                    arm_loans.extend(self.take_transient_since(mark));
+                    outs.push((self.flow_state(), self.diverged));
                 }
-                self.loans.extend(arm_loans);
-                self.join_moved(&before, &branches);
+                if !outs.is_empty() {
+                    self.join_flow(&before, outs);
+                }
+                self.diverged = self.diverged || outer_left;
                 Ok(())
             }
             Expr::Range { start, end, .. } => {
@@ -3685,15 +4502,6 @@ impl<'a> BChecker<'a> {
                         state.moved_line = self.cur_line;
                     }
                     self.transfer_loans(id, dest, false);
-                    // v1.2: a moved guard's loan moves with it, so
-                    // the destination is a guard holder too (its
-                    // loan is extended to its scope end like the
-                    // original's — see `pop_scope`).
-                    if self.guard_vars.contains(&id) {
-                        if let Dest::Var(d) = dest {
-                            self.guard_vars.insert(d);
-                        }
-                    }
                 }
                 Ok(())
             }
@@ -3963,14 +4771,18 @@ impl<'a> BChecker<'a> {
             }
         }
         // Body unit: fresh scopes (params + captures at depth 1,
-        // mirroring the type checker), fresh loop stack, and the
+        // mirroring the type checker), its own loop, and the
         // closure's var_types key. Statement sequence numbers
         // keep counting so Analyze/Check liveness lines up.
         let saved_scopes =
             std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         let closure_fn_name = format!("{}#closure{id}", self.cur_fn);
         let saved_fn = std::mem::replace(&mut self.cur_fn, closure_fn_name);
-        let saved_loops = std::mem::take(&mut self.loop_stack);
+        // A `break` cannot leave it and no assignment in it is certain
+        // to run, so for liveness it is a loop without a body depth.
+        let outer_loop = self.enter_loop();
+        let saved_exits = std::mem::take(&mut self.loop_exits);
+        let saved_left = std::mem::replace(&mut self.diverged, false);
         let saved_stmt_depth = self.stmt_depth;
         let saved_line = self.cur_line;
         self.cur_line = line;
@@ -3981,7 +4793,8 @@ impl<'a> BChecker<'a> {
                     state.borrow_of =
                         vec![Origin::Local(pid, vec![PathElem::Deref])];
                 } else if contains_ref(&state.ty) {
-                    state.borrow_of = vec![Origin::Local(pid, vec![])];
+                    state.borrow_of =
+                        vec![Origin::Local(pid, vec![PathElem::Deref])];
                 }
             }
         }
@@ -4020,7 +4833,9 @@ impl<'a> BChecker<'a> {
         });
         self.scopes = saved_scopes;
         self.cur_fn = saved_fn;
-        self.loop_stack = saved_loops;
+        self.exit_loop(outer_loop);
+        self.loop_exits = saved_exits;
+        self.diverged = saved_left;
         self.stmt_depth = saved_stmt_depth;
         self.cur_line = saved_line;
         result
@@ -4154,10 +4969,11 @@ impl<'a> BChecker<'a> {
                     Some(Ty::Fn(_, _))
                 ) {
                     self.check_ident(name, Ctx::Read, Dest::Transient)?;
+                    let mark = self.next_loan;
                     for arg in args {
                         self.check_expr(arg, Ctx::Move, Dest::Transient)?;
                     }
-                    return Ok(());
+                    return self.store_args(&args.iter().collect::<Vec<_>>(), mark);
                 }
             }
         }
@@ -4326,6 +5142,7 @@ impl<'a> BChecker<'a> {
             let params = self.reborrow_params(name);
             let ends = self.call_ends_borrows(name);
             let mut ended: Vec<(usize, usize)> = Vec::new();
+            let first = self.next_loan;
             for (i, arg) in args.iter().enumerate() {
                 let mark = self.next_loan;
                 self.check_call_arg(arg, params.get(i))?;
@@ -4340,7 +5157,7 @@ impl<'a> BChecker<'a> {
                 !matches!(l.borrower, Borrower::Transient)
                     || !ended.iter().any(|&(a, b)| l.born >= a && l.born < b)
             });
-            return Ok(());
+            return self.store_args(&args.iter().collect::<Vec<_>>(), first);
         }
         // Phase 5b: `v.push(x)` mutates the Vec in place (it may
         // realloc), so the base is a *write* use: it conflicts with
@@ -4452,6 +5269,7 @@ impl<'a> BChecker<'a> {
                 return Ok(());
             }
             if name == "push" {
+                let mark = self.next_loan;
                 for arg in args {
                     self.check_expr(arg, Ctx::Move, Dest::Transient)?;
                 }
@@ -4460,6 +5278,7 @@ impl<'a> BChecker<'a> {
                     let res = self.resolve_place(base);
                     self.check_place_intermediates(&res)?;
                     self.check_place_roots(&res.roots, UseKind::Write)?;
+                    self.store_method_args(base, args, mark)?;
                 }
                 return Ok(());
             }
@@ -4469,6 +5288,7 @@ impl<'a> BChecker<'a> {
             // (tombstone + length); `m.get(k)` / `m.contains(k)`
             // only read both.
             if name == "insert" {
+                let mark = self.next_loan;
                 for arg in args {
                     self.check_expr(arg, Ctx::Move, Dest::Transient)?;
                 }
@@ -4477,6 +5297,7 @@ impl<'a> BChecker<'a> {
                     let res = self.resolve_place(base);
                     self.check_place_intermediates(&res)?;
                     self.check_place_roots(&res.roots, UseKind::Write)?;
+                    self.store_method_args(base, args, mark)?;
                 }
                 return Ok(());
             }
@@ -4506,15 +5327,11 @@ impl<'a> BChecker<'a> {
             // mutex cannot be moved while locked. The loan is
             // created by `create_borrow`, so it gets the same
             // conflict checks and liveness expiry as a `&mut`
-            // borrow; `lock()`'s destination variable is recorded
-            // in `guard_vars` so its loan is extended to the end
-            // of its scope (the IR unlocks a guard at scope end,
+            // borrow; a variable holding a guard is in use to the
+            // end of its scope (the IR unlocks a guard at scope end,
             // not at last use — see `pop_scope`).
             if name == "lock" {
                 self.check_expr(base, Ctx::Read, Dest::Transient)?;
-                if let Dest::Var(v) = dest {
-                    self.guard_vars.insert(v);
-                }
                 if self.mode == Mode::Check {
                     let res = self.resolve_place(base);
                     self.check_place_intermediates(&res)?;
@@ -4532,9 +5349,6 @@ impl<'a> BChecker<'a> {
             // on the `Some` path.
             if name == "try_lock" {
                 self.check_expr(base, Ctx::Read, Dest::Transient)?;
-                if let Dest::Var(v) = dest {
-                    self.guard_vars.insert(v);
-                }
                 if self.mode == Mode::Check {
                     let res = self.resolve_place(base);
                     self.check_place_intermediates(&res)?;
@@ -4574,6 +5388,7 @@ impl<'a> BChecker<'a> {
             if let Some((_method, kind, _recv)) =
                 self.resolve_trait_call(base, name)
             {
+                let mark = self.next_loan;
                 for arg in args {
                     self.check_expr(arg, Ctx::Move, Dest::Transient)?;
                 }
@@ -4590,10 +5405,23 @@ impl<'a> BChecker<'a> {
                             let res = self.resolve_place(base);
                             self.check_place_intermediates(&res)?;
                             self.check_place_roots(&res.roots, UseKind::Write)?;
+                            self.store_method_args(base, args, mark)?;
                         }
                     }
                 }
-                return Ok(());
+                if self.mode == Mode::Check
+                    && kind != SelfKind::ByValue
+                    && contains_ref(&self.call_ty(callee, args))
+                {
+                    // v4.12.3: the result may borrow from the receiver.
+                    let place = self.receiver_place(base);
+                    self.check_borrow(
+                        &place,
+                        kind == SelfKind::RefMut,
+                        Dest::Transient,
+                    )?;
+                }
+                return self.store_args(&args.iter().collect::<Vec<_>>(), mark);
             }
         }
         // A non-identifier callee: a `fn`-typed value (struct
@@ -4603,11 +5431,57 @@ impl<'a> BChecker<'a> {
         let fn_value = matches!(self.expr_ty(callee), Ty::Fn(_, _))
             || matches!(callee, Expr::Closure { .. });
         self.check_expr(callee, Ctx::Read, Dest::Transient)?;
+        let mark = self.next_loan;
         for arg in args {
             let ctx = if fn_value { Ctx::Move } else { Ctx::Read };
             self.check_expr(arg, ctx, Dest::Transient)?;
         }
+        if fn_value {
+            return self.store_args(&args.iter().collect::<Vec<_>>(), mark);
+        }
         Ok(())
+    }
+
+    fn call_ty(&self, callee: &Expr, args: &[Expr]) -> Ty {
+        self.expr_ty(&Expr::Call {
+            callee: Box::new(callee.clone()),
+            args: args.to_vec(),
+        })
+    }
+
+    /// v4.12.3: the place a method borrows: what the receiver refers to
+    /// when it is a variable holding a reference, the receiver otherwise.
+    fn receiver_place(&self, base: &Expr) -> Expr {
+        if matches!(base, Expr::Ident(_))
+            && matches!(self.expr_ty(base), Ty::Ref { .. })
+        {
+            return Expr::Unary {
+                op: UnOp::Deref,
+                expr: Box::new(base.clone()),
+            };
+        }
+        base.clone()
+    }
+
+    /// v4.12.3: `v.push(&x)`: the receiver now holds the argument.
+    fn store_method_args(
+        &mut self,
+        base: &Expr,
+        args: &[Expr],
+        mark: usize,
+    ) -> Result<(), BorrowError> {
+        if !args.iter().any(|a| contains_ref(&self.expr_ty(a))) {
+            return Ok(());
+        }
+        let origins =
+            union_origins(args.iter().map(|a| self.expr_borrow_of(a)));
+        let into: Vec<Origin> = self
+            .resolve_place(base)
+            .roots
+            .into_iter()
+            .map(|(r, p)| Origin::Local(r, p))
+            .collect();
+        self.store_into(self.base_var(base), &into, mark, &origins)
     }
 }
 
@@ -4653,6 +5527,13 @@ mod tests {
 
     // B0c (G-10): a `HashMap` key moves into the map, and the map
     // cannot be mutated while borrowed.
+    #[test]
+    fn valid_flow_borrowchecks() {
+        if let Err(e) = borrowcheck_file("ferra-src/borrowck_cases/valid_flow.fer") {
+            panic!("{}", e.message);
+        }
+    }
+
     #[test]
     fn hashmap_key_moves_and_mutation_conflicts_with_borrow() {
         assert_borrow_ok(
@@ -5706,6 +6587,11 @@ fn run(v: &mut Vec<i64>) { let a = pick(v); let b = pick(v); a.push(1); b.push(1
             ("ferra-src/borrowck_cases/err_two_mut_args.fer", "cannot borrow `x` as mutable more than once"),
             ("ferra-src/borrowck_cases/err_guard_two_locks.fer", "cannot use `m` because it is mutably borrowed"),
             ("ferra-src/borrowck_cases/err_result_borrows.fer", "cannot borrow `v` as mutable because it is also borrowed as immutable"),
+            ("ferra-src/borrowck_cases/err_arg_stored_in_arg.fer", "cannot assign to `x` because it is borrowed"),
+            ("ferra-src/borrowck_cases/err_arg_stored_outlives.fer", "borrowed value `x` does not live long enough"),
+            ("ferra-src/borrowck_cases/err_generic_ret_ref.fer", "cannot assign to `x` because it is borrowed"),
+            ("ferra-src/borrowck_cases/err_trait_ret_ref.fer", "cannot assign to `h.v` because it is borrowed"),
+            ("ferra-src/borrowck_cases/err_loop_carried_ref.fer", "cannot assign to `x` because it is borrowed"),
         ] {
             match borrowcheck_file(path) {
                 Ok(()) => panic!("{path} should fail to borrowcheck"),

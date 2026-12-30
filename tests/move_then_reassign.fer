@@ -1,0 +1,235 @@
+// v4.12.3: a variable moved in one place and assigned again in another
+// is dropped exactly once, whichever way the program runs. Lowering used
+// to follow the source text only and freed values that had a new owner.
+// Expected output:
+//   10 11 16
+//   6
+//   304 6 15 17 122 42
+//   25 37 2 13
+fn ints(n: i32, k: i32) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        v.push(k);
+        i += 1;
+    }
+    return v;
+}
+
+fn grow(v: &mut Vec<i32>, k: i32) {
+    let mut i = 0;
+    while i < 50000 {
+        v.push(k);
+        i += 1;
+    }
+}
+
+fn hand_over(rounds: i32, endless: bool) -> i32 {
+    let mut head = ints(40000, 1);
+    let mut r = 0;
+    let mut again = true;
+    let mut sum = 0;
+    while again {
+        again = false;
+        let mut next: Vec<i32> = Vec::new();
+        let mut c = 0;
+        while c < head.len() {
+            next.push(head[c]);
+            c += 1;
+        }
+        grow(&mut next, r);
+        r += 1;
+        if r < rounds {
+            sum += next[next.len() - 1];
+            head = next;
+            again = true;
+        } else {
+            if endless {
+                next = ints(60000, 9);
+            }
+            sum += next[next.len() - 1] + head[0];
+        }
+    }
+    return sum;
+}
+
+fn last(v: Vec<i32>) -> i32 {
+    return v[v.len() - 1];
+}
+
+fn move_at_end() {
+    let mut v = int4(0);
+    let mut i = 0;
+    let mut s = 0;
+    while i < 4 {
+        v = int4(i);
+        s += last(v);
+        i += 1;
+    }
+    println!("{}", s);
+}
+
+fn int4(n: i32) -> Vec<i32> {
+    return ints(40000, n);
+}
+
+struct S {
+    a: String,
+    b: String,
+    n: i32,
+}
+
+fn eats(s: String) -> i32 {
+    return s.len();
+}
+
+fn eat(v: Vec<String>) -> i32 {
+    return v.len();
+}
+
+fn mk(n: i32) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        v.push(format!("item number {} of a long list", i));
+        i += 1;
+    }
+    return v;
+}
+
+fn ms(i: i32) -> S {
+    return S {
+        a: format!("field a with some text {}", i),
+        b: format!("field b with some text {}", i),
+        n: i,
+    };
+}
+
+fn eat_s(s: S) -> i32 {
+    return s.a.len() + s.n;
+}
+
+fn cond(c: bool) -> i32 {
+    let mut v = mk(3);
+    if c {
+        eat(v);
+        v = mk(5);
+    }
+    v.push("x".to_string());
+    return v.len();
+}
+
+fn ret(c: i32) -> i32 {
+    let mut v = mk(3);
+    let mut i = 0;
+    let mut t = 0;
+    while i < 6 {
+        if i == c {
+            return t + v.len();
+        }
+        if i == 4 {
+            t += eat(v);
+            if c == 9 {
+                break;
+            }
+            v = mk(2);
+            i += 1;
+            continue;
+        }
+        t += v.len();
+        i += 1;
+    }
+    return t;
+}
+
+fn st(c: bool) -> i32 {
+    let mut s = ms(1);
+    let mut i = 0;
+    let mut t = 0;
+    while i < 3 {
+        if c {
+            t += eat_s(s);
+            s = ms(i);
+        } else {
+            s = ms(i + 100);
+            s.a = "new a value here".to_string();
+        }
+        i += 1;
+    }
+    return t + s.b.len() + s.a.len();
+}
+
+fn opt(c: bool) -> i32 {
+    let mut o: Option<String> = Some("hello out there, friend".to_string());
+    let mut t = 0;
+    let mut i = 0;
+    while i < 3 {
+        match o {
+            Some(s) => {
+                t += s.len();
+            }
+            None => {
+                t += 1;
+            },
+        }
+        if c {
+            o = None;
+        } else {
+            o = Some(format!("round {}", i));
+        }
+        i += 1;
+    }
+    return t;
+}
+
+fn par(v: Vec<String>, c: bool) -> i32 {
+    let mut w = v;
+    if c {
+        let z = w;
+        w = mk(1);
+        return z.len();
+    }
+    w = mk(7);
+    return w.len();
+}
+
+fn late(c: bool) -> i32 {
+    let mut x: String;
+    let mut t = 0;
+    if c {
+        x = "assigned late".to_string();
+        t = eats(x);
+    } else {
+        x = "other".to_string();
+        t = x.len();
+    }
+    return t;
+}
+
+fn main() {
+    println!("{} {} {}", hand_over(1, true), hand_over(5, false), hand_over(5, true));
+    move_at_end();
+    let mut k = 0;
+    while k < 200 {
+        let a = cond(
+            true,
+        ) + cond(
+            false,
+        ) + ret(
+            2,
+        ) + ret(
+            9,
+        ) + ret(
+            20,
+        ) + st(
+            true,
+        ) + st(
+            false,
+        ) + opt(true) + opt(false) + par(mk(2), true) + par(mk(2), false) + late(true) + late(false);
+        if k == 199 {
+            println!("{} {} {} {} {} {}", a, cond(true), ret(9), ret(20), st(true), st(false));
+            println!("{} {} {} {}", opt(true), opt(false), par(mk(2), true), late(true));
+        }
+        k += 1;
+    }
+}

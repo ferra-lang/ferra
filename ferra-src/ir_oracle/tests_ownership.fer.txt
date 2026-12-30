@@ -51,13 +51,19 @@ fn main() -> ():
     t26 = addr .Lstr1
     t27 = String::from(t26)
     t28 = t27
+    t64 = 1
+    t64 = 0
     t29 = t28
     print[stdout] str t29
     print[stdout] newline
     t30 = 0
     t31 = addr .Lstr2
     t32 = String::from(t31)
+    jump L2 if !t64
+    drop[String] t28
+  L2:
     t28 = t32
+    t64 = 1
     print[stdout] str t28
     print[stdout] newline
     t33 = 0
@@ -110,44 +116,46 @@ fn main() -> ():
     print[stdout] newline
     t63 = 0
     drop[String] t29
+    jump L3 if !t64
     drop[String] t28
+  L3:
     return
 fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t1 = t0 != (f64) t0
-    jump L2 if !t1
+    jump L4 if !t1
     t2 = addr .Lstr3
     t3 = String::from(t2)
     return t3
-    jump L3
-  L2:
-  L3:
+    jump L5
+  L4:
+  L5:
     t4 = 0
     t5 = f64(0x0)
     t6 = t0 != (f64) t5
     t7 = 0
-    jump L4 if !t6
+    jump L6 if !t6
     t8 = f64(0x4000000000000000)
     t9 = t0 / (f64) t8
     t10 = t9 == (f64) t0
     t7 = t10
-  L4:
-    jump L5 if !t7
+  L6:
+    jump L7 if !t7
     t11 = f64(0x0)
     t12 = t0 > (f64) t11
-    jump L7 if !t12
+    jump L9 if !t12
     t13 = addr .Lstr4
     t14 = String::from(t13)
     return t14
-    jump L8
-  L7:
-  L8:
+    jump L10
+  L9:
+  L10:
     t15 = 0
     t16 = addr .Lstr5
     t17 = String::from(t16)
     return t17
-    jump L6
-  L5:
-  L6:
+    jump L8
+  L7:
+  L8:
     t18 = 0
     t19 = addr .Lstr6
     t20 = String::from(t19)
@@ -155,7 +163,7 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t22 = t0
     t23 = f64(0x0)
     t24 = t22 < (f64) t23
-    jump L9 if !t24
+    jump L11 if !t24
     t25 = addr .Lstr7
     t26 = String::from(t25)
     drop[String] t21
@@ -163,71 +171,71 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t27 = f64(0x0)
     t28 = t27 - (f64) t22
     t22 = t28
-    jump L10
-  L9:
-  L10:
+    jump L12
+  L11:
+  L12:
     t29 = 0
     t30 = f64(0x0)
     t31 = t22 == (f64) t30
-    jump L11 if !t31
+    jump L13 if !t31
     t32 = f64(0x3ff0000000000000)
     t33 = t32 / (f64) t22
     t34 = f64(0x0)
     t35 = t33 < (f64) t34
-    jump L13 if !t35
+    jump L15 if !t35
     t36 = addr .Lstr8
     t37 = String::from(t36)
     drop[String] t21
     return t37
-    jump L14
-  L13:
-  L14:
+    jump L16
+  L15:
+  L16:
     t38 = 0
     t39 = addr .Lstr9
     t40 = call ferra_str_concat(t21, t39)
     drop[String] t21
     return t40
-    jump L12
-  L11:
-  L12:
+    jump L14
+  L13:
+  L14:
     t41 = 0
     t42 = t22
     t43 = 0
     t44 = t43
-  L15:
+  L17:
     t45 = f64(0x4024000000000000)
     t46 = t22 >= (f64) t45
-    jump L16 if !t46
+    jump L18 if !t46
     t47 = f64(0x4024000000000000)
     t48 = t22 / (f64) t47
     t22 = t48
     t49 = 1
     t50 = t44 + t49
     t44 = t50
-    jump L15
-  L16:
+    jump L17
+  L18:
     t51 = 0
-  L17:
+  L19:
     t52 = f64(0x3ff0000000000000)
     t53 = t22 < (f64) t52
-    jump L18 if !t53
+    jump L20 if !t53
     t54 = f64(0x4024000000000000)
     t55 = t22 * (f64) t54
     t22 = t55
     t56 = 1
     t57 = t44 - t56
     t44 = t57
-    jump L17
-  L18:
+    jump L19
+  L20:
     t58 = 0
     t59 = Vec::new()
     t60 = t59
     t61 = 0
     t62 = t61
-  L19:
+  L21:
     t63 = 18
     t64 = t62 < t63
-    jump L20 if !t64
+    jump L22 if !t64
     t65 = t22 as i64
     t66 = t65
     t60.push(t66)
@@ -240,8 +248,8 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t72 = 1
     t73 = t62 + t72
     t62 = t73
-    jump L19
-  L20:
+    jump L21
+  L22:
     t74 = 0
     t75 = 17
     t76 = t75
@@ -249,35 +257,35 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t78 = t77
     t79 = 1
     t80 = t79
-  L21:
+  L23:
     t81 = 17
     t82 = t80 <= t81
-    jump L22 if !t82
+    jump L24 if !t82
     t83 = 17
     t84 = t80 < t83
-    jump L23 if !t84
+    jump L25 if !t84
     t85 = &t60[t80] (vec)
     t86 = *t85
     t87 = 5
     t88 = t86 >= t87
     t89 = t88
-    jump L24
-  L23:
+    jump L26
+  L25:
     t90 = 17
     t91 = &t60[t90] (vec)
     t92 = *t91
     t93 = 5
     t94 = t92 >= t93
     t89 = t94
-  L24:
+  L26:
     t95 = t89
     t96 = f64(0x0)
     t97 = t96
     t98 = 0
     t99 = t98
-  L25:
+  L27:
     t100 = t99 < t80
-    jump L26 if !t100
+    jump L28 if !t100
     t101 = f64(0x4024000000000000)
     t102 = t97 * (f64) t101
     t103 = &t60[t99] (vec)
@@ -288,94 +296,94 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t107 = 1
     t108 = t99 + t107
     t99 = t108
-    jump L25
-  L26:
+    jump L27
+  L28:
     t109 = 0
-    jump L27 if !t95
+    jump L29 if !t95
     t110 = f64(0x3ff0000000000000)
     t111 = t97 + (f64) t110
     t97 = t111
-    jump L28
-  L27:
-  L28:
+    jump L30
+  L29:
+  L30:
     t112 = 0
     t113 = t44 - t80
     t114 = 1
     t115 = t113 + t114
     t116 = t115
-  L29:
+  L31:
     t117 = 0
     t118 = t116 > t117
-    jump L30 if !t118
+    jump L32 if !t118
     t119 = f64(0x4024000000000000)
     t120 = t97 * (f64) t119
     t97 = t120
     t121 = 1
     t122 = t116 - t121
     t116 = t122
-    jump L29
-  L30:
+    jump L31
+  L32:
     t123 = 0
-  L31:
+  L33:
     t124 = 0
     t125 = t116 < t124
-    jump L32 if !t125
+    jump L34 if !t125
     t126 = f64(0x4024000000000000)
     t127 = t97 / (f64) t126
     t97 = t127
     t128 = 1
     t129 = t116 + t128
     t116 = t129
-    jump L31
-  L32:
+    jump L33
+  L34:
     t130 = 0
     t131 = t97 == (f64) t42
-    jump L33 if !t131
+    jump L35 if !t131
     t76 = t80
     t78 = t95
-    jump L22
-    jump L34
-  L33:
-  L34:
+    jump L24
+    jump L36
+  L35:
+  L36:
     t132 = 0
     t133 = 1
     t134 = t80 + t133
     t80 = t134
-    jump L21
-  L22:
+    jump L23
+  L24:
     t135 = 0
     t136 = 17
     t137 = t76 == t136
     t138 = 0
-    jump L35 if !t137
+    jump L37 if !t137
     t139 = !t78
     t138 = t139
-  L35:
-    jump L36 if !t138
+  L37:
+    jump L38 if !t138
     t140 = 17
     t141 = &t60[t140] (vec)
     t142 = *t141
     t143 = 5
     t144 = t142 >= t143
     t78 = t144
-    jump L37
-  L36:
-  L37:
+    jump L39
+  L38:
+  L39:
     t145 = 0
-    jump L38 if !t78
+    jump L40 if !t78
     t146 = 1
     t147 = t76 - t146
     t148 = t147
     t149 = 0
     t150 = t149
-  L40:
+  L42:
     t151 = !t150
-    jump L41 if !t151
+    jump L43 if !t151
     t152 = &t60[t148] (vec)
     t153 = *t152
     t154 = 9
     t155 = t153 < t154
-    jump L42 if !t155
+    jump L44 if !t155
     t156 = &t60[t148] (vec)
     t157 = *t156
     t158 = 1
@@ -384,14 +392,14 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     *t160 = t159
     t161 = 1
     t150 = t161
-    jump L43
-  L42:
+    jump L45
+  L44:
     t162 = 0
     t163 = &t60[t148] (vec)
     *t163 = t162
     t164 = 0
     t165 = t148 == t164
-    jump L44 if !t165
+    jump L46 if !t165
     t166 = 1
     t167 = 0
     t168 = &t60[t167] (vec)
@@ -401,43 +409,43 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t44 = t170
     t171 = 1
     t150 = t171
-    jump L45
-  L44:
+    jump L47
+  L46:
     t172 = 1
     t173 = t148 - t172
     t148 = t173
     t174 = 0
-  L45:
+  L47:
     t175 = 0
-  L43:
+  L45:
     t176 = 0
-    jump L40
-  L41:
+    jump L42
+  L43:
     t177 = 0
-    jump L39
-  L38:
-  L39:
+    jump L41
+  L40:
+  L41:
     t178 = 0
     t179 = 1
     t180 = t76 - t179
     t181 = t180
-  L46:
+  L48:
     t182 = 0
     t183 = t181 > t182
     t184 = 0
-    jump L48 if !t183
+    jump L50 if !t183
     t185 = &t60[t181] (vec)
     t186 = *t185
     t187 = 0
     t188 = t186 == t187
     t184 = t188
-  L48:
-    jump L47 if !t184
+  L50:
+    jump L49 if !t184
     t189 = 1
     t190 = t181 - t189
     t181 = t190
-    jump L46
-  L47:
+    jump L48
+  L49:
     t191 = 0
     t192 = addr .Lstr6
     t193 = String::from(t192)
@@ -445,20 +453,20 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t195 = -4
     t196 = t44 >= t195
     t197 = 0
-    jump L49 if !t196
+    jump L51 if !t196
     t198 = 16
     t199 = t44 <= t198
     t197 = t199
-  L49:
-    jump L50 if !t197
+  L51:
+    jump L52 if !t197
     t200 = 0
     t201 = t44 >= t200
-    jump L52 if !t201
+    jump L54 if !t201
     t202 = 0
     t203 = t202
-  L54:
+  L56:
     t204 = t203 <= t44
-    jump L55 if !t204
+    jump L57 if !t204
     t205 = 48
     t206 = &t60[t203] (vec)
     t207 = *t206
@@ -469,11 +477,11 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t211 = 1
     t212 = t203 + t211
     t203 = t212
-    jump L54
-  L55:
+    jump L56
+  L57:
     t213 = 0
     t214 = t181 > t44
-    jump L56 if !t214
+    jump L58 if !t214
     t215 = 46
     t216 = call ferra_str_append_byte(t194, t215)
     t194 = t216
@@ -481,9 +489,9 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t218 = 1
     t219 = t44 + t218
     t220 = t219
-  L58:
+  L60:
     t221 = t220 <= t181
-    jump L59 if !t221
+    jump L61 if !t221
     t222 = 48
     t223 = &t60[t220] (vec)
     t224 = *t223
@@ -494,15 +502,15 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t228 = 1
     t229 = t220 + t228
     t220 = t229
-    jump L58
-  L59:
+    jump L60
+  L61:
     t230 = 0
-    jump L57
-  L56:
-  L57:
+    jump L59
+  L58:
+  L59:
     t231 = 0
-    jump L53
-  L52:
+    jump L55
+  L54:
     t232 = 48
     t233 = call ferra_str_append_byte(t194, t232)
     t194 = t233
@@ -514,10 +522,10 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t238 = 1
     t239 = t44 + t238
     t240 = t239
-  L60:
+  L62:
     t241 = 0
     t242 = t240 < t241
-    jump L61 if !t242
+    jump L63 if !t242
     t243 = 48
     t244 = call ferra_str_append_byte(t194, t243)
     t194 = t244
@@ -525,14 +533,14 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t246 = 1
     t247 = t240 + t246
     t240 = t247
-    jump L60
-  L61:
+    jump L62
+  L63:
     t248 = 0
     t249 = 0
     t250 = t249
-  L62:
+  L64:
     t251 = t250 <= t181
-    jump L63 if !t251
+    jump L65 if !t251
     t252 = 48
     t253 = &t60[t250] (vec)
     t254 = *t253
@@ -543,13 +551,13 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t258 = 1
     t259 = t250 + t258
     t250 = t259
-    jump L62
-  L63:
+    jump L64
+  L65:
     t260 = 0
-  L53:
+  L55:
     t261 = 0
-    jump L51
-  L50:
+    jump L53
+  L52:
     t262 = 48
     t263 = 0
     t264 = &t60[t263] (vec)
@@ -560,16 +568,16 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t268 = 0
     t269 = 0
     t270 = t181 > t269
-    jump L64 if !t270
+    jump L66 if !t270
     t271 = 46
     t272 = call ferra_str_append_byte(t194, t271)
     t194 = t272
     t273 = 0
     t274 = 1
     t275 = t274
-  L66:
+  L68:
     t276 = t275 <= t181
-    jump L67 if !t276
+    jump L69 if !t276
     t277 = 48
     t278 = &t60[t275] (vec)
     t279 = *t278
@@ -580,12 +588,12 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t283 = 1
     t284 = t275 + t283
     t275 = t284
-    jump L66
-  L67:
+    jump L68
+  L69:
     t285 = 0
-    jump L65
-  L64:
-  L65:
+    jump L67
+  L66:
+  L67:
     t286 = 0
     t287 = 101
     t288 = call ferra_str_append_byte(t194, t287)
@@ -593,14 +601,14 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t289 = 0
     t290 = 0
     t291 = t44 >= t290
-    jump L68 if !t291
+    jump L70 if !t291
     t292 = 43
     t293 = call ferra_str_append_byte(t194, t292)
     t194 = t293
     t294 = 0
-    jump L69
-  L68:
-  L69:
+    jump L71
+  L70:
+  L71:
     t295 = 0
     t296 = call ferra_int_to_string(t44)
     t297 = t296
@@ -609,7 +617,7 @@ fn __ferra_f64_to_string(x: f64 in t0) -> String:
     t299 = 0
     drop[String] t297
     t300 = 0
-  L51:
+  L53:
     t301 = 0
     t302 = call ferra_str_concat(t21, t194)
     drop[String] t194
