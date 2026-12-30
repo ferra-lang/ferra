@@ -30,6 +30,22 @@ use std::fmt;
 pub type Temp = u32;
 pub type LabelId = u32;
 
+/// Whether a value of this type cannot contain a reference.
+fn holds_no_ref(ty: &IrTy) -> bool {
+    match ty {
+        IrTy::Int | IrTy::Bool | IrTy::Float | IrTy::Unit | IrTy::String => {
+            true
+        }
+        IrTy::Box(t) | IrTy::Vec(t) | IrTy::Option(t) | IrTy::Array(t, _) => {
+            holds_no_ref(t)
+        }
+        IrTy::Result(a, b) => holds_no_ref(a) && holds_no_ref(b),
+        IrTy::Tuple(ts) => ts.iter().all(holds_no_ref),
+        IrTy::Struct { fields, .. } => fields.iter().all(holds_no_ref),
+        _ => false,
+    }
+}
+
 /// The only types codegen v0.1 represents. Every one of them fits in a
 /// single 64-bit slot, except arrays, which occupy one slot per element
 /// starting at their base temp: integers and bools as values, `&str`/
@@ -3014,6 +3030,13 @@ struct FnLower {
     /// `file:line:col` like the other stages.
     cur_line: usize,
     cur_col: usize,
+    /// The value `lower_ref` borrowed last, when it was a temporary
+    /// (`&f()`): nothing else owns it, so the call that receives the
+    /// reference frees it afterwards (`lower_plain_call`).
+    borrowed_temp: Option<(Temp, IrTy)>,
+    /// New values the built-in method or `String::from` being lowered
+    /// only reads (`f().len()`): freed once its code is complete.
+    read_temps: Vec<(Temp, IrTy)>,
     /// (instruction index, variable id, event) for the function
     /// being lowered, in emission order.
     drop_events: Vec<(usize, usize, DropEvent)>,
@@ -3057,6 +3080,8 @@ impl FnLower {
             expected: None,
             cur_line: 0,
             cur_col: 0,
+            borrowed_temp: None,
+            read_temps: Vec::new(),
             drop_events: Vec::new(),
             var_ids: 0,
         }
@@ -6367,7 +6392,14 @@ impl FnLower {
                     self.lower_ref(expr, *op == UnOp::RefMut)
                 }
             },
-            Expr::Call { callee, args } => self.lower_call(callee, args),
+            Expr::Call { callee, args } => {
+                let depth = self.read_temps.len();
+                let result = self.lower_call(callee, args);
+                for (t, ty) in self.read_temps.split_off(depth) {
+                    self.emit_drop_value(t, &ty);
+                }
+                result
+            }
             Expr::Index { base, index } => {
                 // v4.10: `s[a..b]` on a String/&str is an owned
                 // String copy of the byte range (bounds-checked).
@@ -7677,6 +7709,7 @@ impl FnLower {
                         "ferra_str_slice_checked",
                         vec![bt, st, et],
                     );
+                    self.borrowed_temp = Some((dest, IrTy::String));
                     return Ok((dest, IrTy::String));
                 }
                 let (st, _) = self.lower_expr(start)?;
@@ -7830,6 +7863,7 @@ impl FnLower {
                 // `&mut self` mutation must reach the variable,
                 // not a copy.)
                 let (t, ty) = self.lower_expr_ctx(expr, UseCtx::Move)?;
+                self.borrowed_temp = Some((t, ty.clone()));
                 // A String value IS its heap pointer: `&s` is a
                 // `&str`, not a pointer to the temp.
                 if matches!(ty, IrTy::String) {
@@ -8015,6 +8049,8 @@ impl FnLower {
                 lhs: lt,
                 rhs: rt,
             });
+            self.drop_new_operand(left, lt, &lty);
+            self.drop_new_operand(right, rt, &rty);
             let zero = self.const_val(0);
             let dest = self.fresh_temp();
             let int_op = match op {
@@ -8091,6 +8127,8 @@ impl FnLower {
                 name: "ferra_str_concat".to_string(),
                 args: vec![lt, rt],
             });
+            self.drop_new_operand(left, lt, &lty);
+            self.drop_new_operand(right, rt, &rty);
             return Ok((dest, IrTy::String));
         }
         // Phase 5a has no array equality and no `Box<T>` equality
@@ -8182,6 +8220,8 @@ impl FnLower {
             lhs: lt,
             rhs: rt,
         });
+        self.drop_new_operand(left, lt, &lty);
+        self.drop_new_operand(right, rt, &rty);
         let ty = match ir_op {
             IrBinOp::Eq
             | IrBinOp::Ne
@@ -13383,7 +13423,7 @@ impl FnLower {
                 };
             }
             if name == "len" && args.is_empty() {
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = self.lower_read(base)?;
                 return match bty {
                     IrTy::Array(_, n) => {
                         let t = self.fresh_temp();
@@ -14544,7 +14584,7 @@ impl FnLower {
                 let (bt, bty) = self.lower_expr(base)?;
                 match bty {
                     IrTy::String => {
-                        let (at, _) = self.lower_expr(&args[0])?;
+                        let (at, _) = self.lower_read(&args[0])?;
                         let new = self
                             .call_runtime("ferra_str_append", vec![bt, at]);
                         self.write_back_moved(base, new, &IrTy::String)?;
@@ -14562,7 +14602,7 @@ impl FnLower {
             // B0b: read-only `String`/`&str` methods. The base is
             // only borrowed.
             if name == "is_empty" && args.is_empty() {
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = self.lower_read(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => {
                         let len = self.fresh_temp();
@@ -14607,7 +14647,7 @@ impl FnLower {
                 let (bt, bty) = self.lower_str_base(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => {
-                        let (at, _) = self.lower_expr(&args[0])?;
+                        let (at, _) = self.lower_read(&args[0])?;
                         self.lower_str_affix(bt, at, name == "ends_with")
                     }
                     _ => err(format!(
@@ -14624,7 +14664,7 @@ impl FnLower {
                 let (bt, bty) = self.lower_str_base(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => {
-                        let (at, _) = self.lower_expr(&args[0])?;
+                        let (at, _) = self.lower_read(&args[0])?;
                         let t = self.call_runtime(
                             "ferra_str_contains",
                             vec![bt, at],
@@ -14645,7 +14685,7 @@ impl FnLower {
                 let (bt, bty) = self.lower_str_base(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => {
-                        let (at, _) = self.lower_expr(&args[0])?;
+                        let (at, _) = self.lower_read(&args[0])?;
                         let t =
                             self.call_runtime("ferra_str_find", vec![bt, at]);
                         Ok((t, IrTy::Int))
@@ -14678,7 +14718,7 @@ impl FnLower {
                 let (bt, bty) = self.lower_str_base(base)?;
                 return match bty {
                     IrTy::Str | IrTy::String => {
-                        let (at, _) = self.lower_expr(&args[0])?;
+                        let (at, _) = self.lower_read(&args[0])?;
                         self.lower_str_split(bt, at)
                     }
                     _ => err(format!(
@@ -14734,7 +14774,7 @@ impl FnLower {
                 // v1.3: `.clone()` on a `Sender<T>` makes a second
                 // sender on the same channel
                 // (`ferra_channel_clone_sender`).
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = self.lower_read(base)?;
                 return match bty {
                     IrTy::Sender(inner) => {
                         let t = self.fresh_temp();
@@ -14785,7 +14825,7 @@ impl FnLower {
                     );
                     return Ok((t, IrTy::String));
                 }
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = self.lower_read(base)?;
                 return match bty {
                     IrTy::Int => {
                         let t = self.call_runtime(
@@ -15028,7 +15068,7 @@ impl FnLower {
                 // Phase 5a: heap-allocate a length-prefixed copy of the
                 // argument — a `&str` literal or another `String`.
                 // The argument is only borrowed, not moved.
-                let (t, ty) = self.lower_expr(&args[0])?;
+                let (t, ty) = self.lower_read(&args[0])?;
                 match ty {
                     IrTy::Str | IrTy::String => {
                         let dest = self.fresh_temp();
@@ -16927,6 +16967,17 @@ impl FnLower {
             ));
         }
         let mut arg_temps = Vec::with_capacity(args.len());
+        // `f(&g())`: the value of `g()` has no owner that would drop
+        // it, so it is freed right after the call — unless something
+        // that outlives the call could still point into it.
+        let may_free = holds_no_ref(&sig.ret)
+            && sig.params.iter().all(|(_, t)| match t {
+                IrTy::Ptr(inner) => holds_no_ref(inner),
+                IrTy::Str => true,
+                IrTy::Slice(elem) => holds_no_ref(elem),
+                t => holds_no_ref(t),
+            });
+        let mut to_free: Vec<(Temp, IrTy)> = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             // Arguments are consumed by the callee: a heap
             // argument moves out of its variable. Phase 7:
@@ -16934,9 +16985,14 @@ impl FnLower {
             // the argument, so `Ok(x)`/`Err(e)`/`None` in
             // argument position recover their full type.
             let expected = sig.params.get(i).map(|(_, t)| t.clone());
+            self.borrowed_temp = None;
             let (t, ty) = self.with_expected(expected.clone(), |s| {
                 s.lower_expr_ctx(arg, UseCtx::Move)
             })?;
+            let borrowed = self.borrowed_temp.take();
+            if may_free && self.is_borrowed_new_value(arg) {
+                to_free.extend(borrowed);
+            }
             // B0c (G-29): a `&Vec<T>` argument coerces to a
             // `&[T]` parameter (see `coerce_vec_ptr_to_slice`).
             let (t, ty) = match &expected {
@@ -16956,13 +17012,88 @@ impl FnLower {
             arg_temps.push(self.call_arg_temp(t, &ty));
         }
         let ret = sig.ret.clone();
-        match self.emit_call_with_ret(name, &mut arg_temps, &ret) {
+        let result = self.emit_call_with_ret(name, &mut arg_temps, &ret);
+        for (t, ty) in to_free {
+            self.emit_drop_value(t, &ty);
+        }
+        match result {
             Some(v) => Ok(v),
             None => {
                 let t = self.fresh_temp();
                 self.emit(IrInstr::Const { dest: t, val: 0 });
                 Ok((t, IrTy::Unit))
             }
+        }
+    }
+
+    /// Whether `e` makes a new heap value that nothing else owns: a
+    /// call of an ordinary function, `format!`/`vec!`/`String::from`,
+    /// or a method that always returns a copy.
+    fn is_new_value(&self, e: &Expr) -> bool {
+        let Expr::Call { callee, .. } = e else {
+            return false;
+        };
+        match callee.as_ref() {
+            Expr::Ident(name) => {
+                self.lookup_var(name).is_none()
+                    && (matches!(
+                        name.as_str(),
+                        "format!" | "vec!" | "String::from"
+                    ) || self.sigs.contains_key(name))
+            }
+            Expr::Field { name, .. } => matches!(
+                name.as_str(),
+                "clone"
+                    | "to_string"
+                    | "to_lowercase"
+                    | "to_uppercase"
+                    | "trim"
+                    | "trim_start"
+                    | "trim_end"
+                    | "split"
+                    | "lines"
+            ),
+            _ => false,
+        }
+    }
+
+    /// `&<new value>` or `&s[a..b]` (a copy when `s` is a string).
+    fn is_borrowed_new_value(&self, arg: &Expr) -> bool {
+        match arg {
+            Expr::Unary {
+                op: UnOp::Ref,
+                expr,
+            } => {
+                self.is_new_value(expr)
+                    || matches!(expr.as_ref(), Expr::Index { index, .. }
+                        if matches!(index.as_ref(), Expr::Range { .. }))
+            }
+            _ => false,
+        }
+    }
+
+    /// Lower the receiver or argument of a built-in that only reads
+    /// it. A new value is noted in `read_temps`, to be freed when the
+    /// whole built-in call has been lowered.
+    fn lower_read(&mut self, e: &Expr) -> Result<(Temp, IrTy), String> {
+        self.borrowed_temp = None;
+        let (t, ty) = self.lower_expr(e)?;
+        let borrowed = self.borrowed_temp.take();
+        if self.is_borrowed_new_value(e) {
+            self.read_temps.extend(borrowed);
+        } else if matches!(ty, IrTy::String | IrTy::Vec(_))
+            && self.is_new_value(e)
+        {
+            self.read_temps.push((t, ty.clone()));
+        }
+        Ok((t, ty))
+    }
+
+    /// Free a `String`/`Vec` operand that only this expression used.
+    fn drop_new_operand(&mut self, e: &Expr, t: Temp, ty: &IrTy) {
+        if matches!(ty, IrTy::String | IrTy::Vec(_)) && self.is_new_value(e)
+        {
+            self.emit_drop_value(t, ty);
         }
     }
 
@@ -17666,7 +17797,7 @@ impl FnLower {
     /// without this the IR rejected `self.to_lowercase()` inside a
     /// `&self` method on `String`.)
     fn lower_str_base(&mut self, base: &Expr) -> Result<(Temp, IrTy), String> {
-        let (bt, bty) = self.lower_expr(base)?;
+        let (bt, bty) = self.lower_read(base)?;
         match bty {
             IrTy::Ptr(inner) if matches!(inner.as_ref(), IrTy::String) => {
                 Ok((bt, IrTy::String))

@@ -1,0 +1,95 @@
+// Values made only to be read (`f(&make())`, `make().len()`,
+// `make() == make()`) are freed right after use, exactly once.
+struct Item {
+    name: String,
+    tags: Vec<String>,
+}
+
+fn make(i: i32) -> String {
+    return format!("item number {}", i);
+}
+
+fn item(i: i32) -> Item {
+    return Item { name: make(i), tags: tags(i) };
+}
+
+fn tags(i: i32) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    v.push(make(i));
+    v.push(make(i + 1));
+    return v;
+}
+
+fn size(s: &str) -> i32 {
+    return s.len() as i32;
+}
+
+fn count(v: &Vec<String>) -> i32 {
+    return v.len() as i32;
+}
+
+fn same(s: &str) -> &str {
+    return s;
+}
+
+fn name_of(x: &Item) -> String {
+    return x.name.clone();
+}
+
+fn try_it(i: i32) -> Result<i32, String> {
+    if size(&make(i)) > 13 {
+        return Err(make(i).trim());
+    }
+    return Ok(size(&make(i)));
+}
+
+fn round(i: i32) -> i32 {
+    let mut k = size(&make(i)) + count(&tags(i));
+    let x = item(i);
+    k = k + size(&x.name) + size(&x.name.clone()) + size(&x.name[0..4]);
+    k = k + size(&name_of(&item(i)));
+    k = k + make(i).len() as i32 + x.name.split(" ").len() as i32;
+    if make(i) == x.name && make(i) != make(i + 1) {
+        k = k + 1;
+    }
+    if make(1) < make(2) || size(&make(i)) == 0 {
+        k = k + 1;
+    }
+    if x.name.contains(&make(i)) && make(i).starts_with("item") {
+        k = k + 1;
+    }
+    let mut s = String::new();
+    s.push_str(&make(i));
+    s.push_str(&x.name);
+    s.push_str(&s.clone());
+    let kept = same(&make(i)).to_string();
+    let part = String::from(&s[0..6]);
+    let joined = make(i) + &make(i + 1);
+    let low = make(i).to_uppercase().to_lowercase().trim();
+    k = k + size(&s) + size(&kept) + size(&part) + size(&joined) + size(&low);
+    match try_it(i) {
+        Ok(n) => {
+            k = k + n;
+        }
+        Err(e) => {
+            k = k + size(&e) * 100;
+        },
+    }
+    if s != make(i) + &make(i) + &make(i) + &make(i) {
+        return 0 - 1;
+    }
+    if x.name != make(i) || x.tags[1] != make(i + 1) {
+        return 0 - 2;
+    }
+    return k;
+}
+
+fn main() {
+    println!("{}", round(1));
+    println!("{}", round(10));
+    let mut total = 0;
+    for i in 0..300000 {
+        total = (total + round(i % 10)) % 1000003;
+    }
+    println!("{}", total);
+}

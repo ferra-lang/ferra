@@ -16,3 +16,5 @@ subsystem = "gui"
 With `subsystem = "gui"` there is no console: write to a file, not with `println!`.
 
 `examples/hello-window` opens a window with a button that runs a command; `hello-window.exe --selftest` checks the package, writes the result to `%TEMP%\ferra-win32-selftest.txt` and exits with the number of failed checks.
+
+`win_proc_open(pid)` watches a program that something else started; check `win_proc_path` and `win_proc_started` as well, because Windows reuses process numbers. `win_file_time` tells whether a file changed. `win_unix_time` and `win_local_time` give the time. `win_text_wrap` ends in "..." when the text does not fit.

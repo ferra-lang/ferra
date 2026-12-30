@@ -946,6 +946,19 @@ pub fn win_file_delete(w: &mut Win, path: &str) -> bool {
     return win(&mut *w, "DeleteFileW", &vec![p]) & 4294967295i64 != 0;
 }
 
+// When a file was last written: only for telling "changed" from "same".
+// 0 = no such file.
+pub fn win_file_time(w: &mut Win, path: &str) -> i64 {
+    let mut s = win_words_new(path.len() * 2 + 8);
+    let p = win_words_put_wstr(&mut s, 0, path);
+    let mut b = win_words_new(40);
+    let d = win_words_addr(&mut b); // WIN32_FILE_ATTRIBUTE_DATA
+    if win(&mut *w, "GetFileAttributesExW", &vec![p, 0 as i64, d]) & 4294967295i64 == 0 {
+        return 0;
+    }
+    return win_peek_u32(d + 20) + (win_peek_u32(d + 24) << 32);
+}
+
 // Folder of the running program, with the last backslash.
 pub fn win_exe_dir(w: &mut Win) -> String {
     let mut b = win_words_new(8192);
@@ -1043,6 +1056,39 @@ pub fn win_exit_code(w: &mut Win, p: &Proc) -> i64 {
     return win_peek_u32(a);
 }
 
+// A process some other program started: watch it with `win_exit_code`.
+// handle 0 = no such process, or not allowed. Windows gives old numbers to
+// new processes, so check `win_proc_path` and `win_proc_started` too.
+pub fn win_proc_open(w: &mut Win, pid: i64) -> Proc {
+    // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    let h = win(&mut *w, "OpenProcess", &vec![1052672 as i64, 0 as i64, pid]);
+    return Proc { handle: h, pid: pid };
+}
+
+pub fn win_proc_path(w: &mut Win, p: &Proc) -> String {
+    let mut b = win_words_new(8208);
+    let base = win_words_addr(&mut b);
+    win_poke_u32(base, 4096);
+    if win(&mut *w, "QueryFullProcessImageNameW", &vec![p.handle, 0 as i64, base + 8, base]) & 4294967295i64 == 0 {
+        return String::from("");
+    }
+    return win_utf16_to_string(base + 8, win_peek_u32(base) as i32);
+}
+
+// Unix time in seconds at which it started, 0 = unknown.
+pub fn win_proc_started(w: &mut Win, p: &Proc) -> i64 {
+    let mut b = win_words_new(32);
+    let a = win_words_addr(&mut b);
+    if win(&mut *w, "GetProcessTimes", &vec![p.handle, a, a + 8, a + 16, a + 24]) & 4294967295i64 == 0 {
+        return 0;
+    }
+    return win_peek_u64(a) / 10000000 - 11644473600i64;
+}
+
+pub fn win_proc_close(w: &mut Win, p: &Proc) {
+    let _c = win(&mut *w, "CloseHandle", &vec![p.handle]);
+}
+
 // A job: closing it, or this program ending, ends every process in it.
 pub fn win_job_new(w: &mut Win) -> i64 {
     let job = win(&mut *w, "CreateJobObjectW", &vec![0 as i64, 0 as i64]);
@@ -1056,6 +1102,31 @@ pub fn win_job_new(w: &mut Win) -> i64 {
 // End a job and every process in it, children included.
 pub fn win_job_kill(w: &mut Win, job: i64) {
     let _t = win(&mut *w, "TerminateJobObject", &vec![job, 1 as i64]);
+}
+
+// ---- time -----------------------------------------------------------
+
+// Unix time in seconds.
+pub fn win_unix_time(w: &mut Win) -> i64 {
+    let mut b = win_words_new(8);
+    let a = win_words_addr(&mut b);
+    let _g = win(&mut *w, "GetSystemTimeAsFileTime", &vec![a]);
+    return win_peek_u64(a) / 10000000 - 11644473600i64;
+}
+
+fn win_two(n: i32) -> String {
+    if n < 10 {
+        return format!("0{}", n);
+    }
+    return format!("{}", n);
+}
+
+// Local time as "2026-12-30 14:05:09".
+pub fn win_local_time(w: &mut Win) -> String {
+    let mut b = win_words_new(16);
+    let a = win_words_addr(&mut b); // SYSTEMTIME
+    let _g = win(&mut *w, "GetLocalTime", &vec![a]);
+    return format!("{}-{}-{} {}:{}:{}", win_peek_u16(a), win_two(win_peek_u16(a + 2)), win_two(win_peek_u16(a + 6)), win_two(win_peek_u16(a + 8)), win_two(win_peek_u16(a + 10)), win_two(win_peek_u16(a + 12)));
 }
 
 // End this program now with an exit code.
@@ -1366,10 +1437,11 @@ pub fn win_text(w: &mut Win, o: &mut Window, x: i32, y: i32, rw: i32, rh: i32, s
     let _r = win_draw_text(&mut *w, &mut *o, x, y, rw, rh, s, face, size, weight, color, (34852 + align) as i64);
 }
 
-// Text wrapped at words from the top of the box.
+// Text wrapped at words from the top of the box; the last line that fits ends
+// in "..." when there is more.
 pub fn win_text_wrap(w: &mut Win, o: &mut Window, x: i32, y: i32, rw: i32, rh: i32, s: &str, face: &str, size: i32, weight: i32, color: i32) {
-    // DT_WORDBREAK | DT_NOPREFIX
-    let _r = win_draw_text(&mut *w, &mut *o, x, y, rw, rh, s, face, size, weight, color, 2064);
+    // DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_END_ELLIPSIS
+    let _r = win_draw_text(&mut *w, &mut *o, x, y, rw, rh, s, face, size, weight, color, 43024);
 }
 
 // Width in pixels of one line of text.
