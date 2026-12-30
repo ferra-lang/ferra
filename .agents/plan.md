@@ -1,7 +1,7 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-30. Current version: **4.12.3** (local branch
+Updated: 2026-12-31. Current version: **4.12.3** (local branch
 `ergonomics-4.12`, not pushed/released; before it 4.11.0: gaps batch: Windows CI stub, `HashMap::entries`, ui widgets, `std::time`/`std::io` on Windows + macOS ARM64, closures; release pending CI; v4.10.1/v4.10.0 remain unreleased, v4.9.0 was previously released).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
@@ -19,6 +19,13 @@ simplified borrow checker, no null, no raw pointers in safe code.
 Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-15)
+
+- **Faster x86-64 code (2026-12-31, branch `win-gui`, not pushed):** new
+  register allocator, value numbering, live-range splitting, larger inlining
+  limits, in the Rust compiler only (**port to the Ferra-written compiler is
+  open**). `docs/design/REGALLOC-V2.md`. Linux `cargo test`: 588 unit tests
+  and all integration suites pass; gates 55, 4 13 75, 5050, 4000;
+  stage-2 == stage-3.
 
 - **v4.12.3 (2026-12-30, same local branch, not pushed/released):**
   the two borrow-checker holes left open in 4.12.1 are closed in both

@@ -29,7 +29,7 @@
 // the final layout is known.
 
 use crate::ir::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Load address of the single PT_LOAD segment.
 const BASE: u64 = 0x400000;
@@ -381,9 +381,8 @@ struct Emitter {
     /// Per temp of the current function: its value when it is a
     /// constant operand (`regalloc::Shortcuts::imm`).
     imm: Vec<Option<i32>>,
-    /// Names of IR functions that keep RBX/R12-R15 intact (every function
-    /// without inline asm); calls to them need no spill around them.
-    reg_preserving: HashSet<String>,
+    /// Register allocation of the functions not emitted yet, by index.
+    plans: HashMap<usize, (crate::regalloc::Shortcuts, crate::regalloc::Plan)>,
     /// `FERRA_NO_PEEPHOLE=1`: disable the peepholes (A/B comparison).
     no_peephole: bool,
     /// Runtime-helper-local label -> offset in `code`.
@@ -426,7 +425,7 @@ impl Emitter {
             no_regalloc: std::env::var_os("FERRA_NO_REGALLOC").is_some(),
             saved_regs: Vec::new(),
             imm: Vec::new(),
-            reg_preserving: HashSet::new(),
+            plans: HashMap::new(),
             locals: HashMap::new(),
             fixups: Vec::new(),
             rodata: Vec::new(),
@@ -966,6 +965,17 @@ impl Emitter {
 
     /// `cmp <rhs>, <lhs>` for a signed or equality test of temps.
     fn cmp_temps(&mut self, lhs: Temp, rhs: Temp) {
+        if self.only_in_slot(lhs) {
+            let slot = Self::slot_disp(lhs);
+            if let Some(v) = self.imm_of(rhs) {
+                self.imm_slot(7, slot, v); // cmpq $v, slot
+                return;
+            }
+            if let Some(r) = self.reg_of(rhs) {
+                self.mem_rbp(&[0x39], r, slot); // cmp %r, slot
+                return;
+            }
+        }
         let l = self.use_reg(lhs, RAX);
         if self.imm_of(rhs) == Some(0) {
             self.rr(&[0x85], l, l); // test %l, %l (same flags as cmp $0)
@@ -1008,6 +1018,23 @@ impl Emitter {
         match at.1 {
             Some(i) => self.mem_sib(opcode, reg, at.0, i, 3, at.2),
             None => self.mem_base(opcode, reg, at.0, at.2),
+        }
+    }
+
+    /// `t` lives in its slot and no register is known to hold it too.
+    fn only_in_slot(&self, t: Temp) -> bool {
+        let held = matches!(self.last_store, Some((pos, _, st)) if pos == self.code.len() && st == t);
+        self.imm_of(t).is_none() && self.reg_of(t).is_none() && !held && !self.no_peephole
+    }
+
+    /// `op $imm, <slot>` (group 1, see `imm_reg`).
+    fn imm_slot(&mut self, ext: u8, disp: i32, imm: i32) {
+        if (-128..128).contains(&imm) {
+            self.mem_rbp(&[0x83], ext, disp);
+            self.b(imm as u8);
+        } else {
+            self.mem_rbp(&[0x81], ext, disp);
+            self.u32(imm as u32);
         }
     }
 
@@ -1441,6 +1468,15 @@ impl Emitter {
             return Err(e);
         }
         self.build_rodata(prog);
+        // `FERRA_SYM_MAP=file`: write "offset name" of every function
+        // in `.text`, for profilers and disassemblers.
+        if let Some(path) = std::env::var_os("FERRA_SYM_MAP") {
+            let mut syms: Vec<(usize, &str)> =
+                self.syms.iter().map(|(n, o)| (*o, n.as_str())).collect();
+            syms.sort();
+            let text: String = syms.iter().map(|(o, n)| format!("{:x} {}\n", o, n)).collect();
+            std::fs::write(&path, text).map_err(|e| format!("{:?}: {}", path, e))?;
+        }
         if self.is_windows() {
             let text_rva = PE_TEXT_RVA;
             let rdata_rva = align_up(text_rva + self.code.len() as u64, PE_SECTION_ALIGN);
@@ -2948,44 +2984,136 @@ impl Emitter {
         self.emit_runtime(prog);
     }
 
-    fn emit_fn(&mut self, prog: &IrProgram, idx: usize, f: &IrFn) {
-        // Frame: one 8-byte slot per temp, rounded up to a multiple
-        // of 16 so %rsp stays 16-byte aligned at every call.
-        if self.reg_preserving.is_empty() {
-            self.reg_preserving = prog
-                .fns
-                .iter()
-                .map(|g| g.name.clone())
-                .collect();
-        }
-        let sc = if self.no_peephole {
+    fn allocates(&self) -> bool {
+        !self.no_regalloc && matches!(self.target, OsTarget::Linux | OsTarget::Windows)
+    }
+
+    fn shortcuts(&self, f: &IrFn) -> crate::regalloc::Shortcuts {
+        if self.no_peephole {
             crate::regalloc::Shortcuts::none(f)
         } else {
             crate::regalloc::Shortcuts::find(f)
+        }
+    }
+
+    /// Allocate registers for every function, callees before callers
+    /// so a call only gives up the registers its callee changes.
+    /// Inside a recursion cycle all volatile registers count.
+    fn plan_program(&mut self, prog: &IrProgram) {
+        use crate::regalloc::{plan, RegSet, VOLATILE};
+        let volatile: RegSet = VOLATILE.iter().fold(0, |m, r| m | 1 << r);
+        let by_name: HashMap<&str, usize> = prog
+            .fns
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.name.as_str(), i))
+            .collect();
+        let callees = |i: usize| -> Vec<usize> {
+            prog.fns[i]
+                .instrs
+                .iter()
+                .filter_map(|ins| match ins {
+                    IrInstr::Call { name, .. } => by_name.get(name.as_str()).copied(),
+                    _ => None,
+                })
+                .collect()
         };
+        let mut masks: Vec<Option<RegSet>> = vec![None; prog.fns.len()];
+        let mut seen = vec![false; prog.fns.len()];
+        for root in 0..prog.fns.len() {
+            if seen[root] {
+                continue;
+            }
+            seen[root] = true;
+            let mut stack = vec![(root, callees(root))];
+            while let Some((i, rest)) = stack.last_mut() {
+                if let Some(c) = rest.pop() {
+                    if !seen[c] {
+                        seen[c] = true;
+                        stack.push((c, callees(c)));
+                    }
+                    continue;
+                }
+                let i = *i;
+                stack.pop();
+                let f = &prog.fns[i];
+                let sc = self.shortcuts(f);
+                let p = plan(f, &sc, &|name: &str| {
+                    by_name
+                        .get(name)
+                        .map(|&c| masks[c].unwrap_or(volatile))
+                });
+                masks[i] = Some(p.clobbered & volatile);
+                self.plans.insert(i, (sc, p));
+            }
+        }
+    }
+
+    /// Keep the home slot of `t` up to date (`Plan::home`).
+    fn store_home(&mut self, home: &[bool], t: Temp) {
+        if home.get(t as usize) == Some(&true) {
+            if let Some(r) = self.reg_of(t) {
+                self.mem_rbp(&[0x89], r, Self::slot_disp(t));
+            }
+        }
+    }
+
+    /// Do all `(from, to)` register moves at once; clobbers RAX when
+    /// some registers trade places.
+    fn move_regs(&mut self, mut moves: Vec<(u8, u8)>) {
+        moves.retain(|(a, b)| a != b);
+        while !moves.is_empty() {
+            let free = (0..moves.len()).find(|&k| moves.iter().all(|m| m.0 != moves[k].1));
+            if let Some(k) = free {
+                let (from, to) = moves.swap_remove(k);
+                self.rr(&[0x89], from, to);
+            } else {
+                let from = moves[0].0;
+                self.rr(&[0x89], from, RAX);
+                for m in moves.iter_mut().filter(|m| m.0 == from) {
+                    m.0 = RAX;
+                }
+            }
+        }
+    }
+
+    /// First six arguments into their registers: the ones that come
+    /// from registers together, then constants and slots.
+    fn place_args(&mut self, args: &[Temp]) {
+        let regs: Vec<(Temp, u8)> = args.iter().copied().zip(ARG_REGS).collect();
+        let moves = regs
+            .iter()
+            .filter_map(|(t, to)| self.reg_of(*t).map(|from| (from, *to)))
+            .collect();
+        self.move_regs(moves);
+        for (t, to) in regs {
+            if self.reg_of(t).is_none() {
+                self.mov_slot_to_reg(t, to);
+            }
+        }
+    }
+
+    fn emit_fn(&mut self, prog: &IrProgram, idx: usize, f: &IrFn) {
+        // Frame: one 8-byte slot per temp, rounded up to a multiple
+        // of 16 so %rsp stays 16-byte aligned at every call.
         // Register allocation (Linux/Windows direct emitter only).
-        let allocates = !self.no_regalloc
-            && matches!(self.target, OsTarget::Linux | OsTarget::Windows);
-        let plan = if !allocates {
-            None
-        } else {
-            crate::regalloc::plan(f, &sc, &|name: &str| {
-                self.reg_preserving.contains(name)
-            })
+        let allocates = self.allocates();
+        if allocates && self.plans.is_empty() {
+            self.plan_program(prog);
+        }
+        let (sc, plan) = match self.plans.remove(&idx) {
+            Some(p) => p,
+            None => (self.shortcuts(f), crate::regalloc::Plan::default()),
         };
         self.ra.clear();
         self.saved_regs.clear();
-        let mut around: HashMap<usize, Vec<(Temp, u8)>> = HashMap::new();
-        let mut nsave = 0usize;
-        if let Some(p) = plan {
-            for (k, r) in p.used.iter().enumerate() {
-                self.saved_regs
-                    .push((*r, Self::slot_disp(f.ntemps + k as u32)));
-            }
-            nsave = p.used.len();
-            around = p.around;
-            self.ra = p.ra;
-        } else if allocates
+        for (k, r) in plan.used.iter().enumerate() {
+            self.saved_regs
+                .push((*r, Self::slot_disp(f.ntemps + k as u32)));
+        }
+        let mut nsave = plan.used.len();
+        self.ra = plan.ra;
+        if allocates
             && f.instrs.iter().any(|i| matches!(i, IrInstr::Asm { .. }))
         {
             // Inline asm may change any register, named or not
@@ -3033,40 +3161,48 @@ impl Emitter {
             self.mem_rbp(&[0x89], r, disp);
         }
         // Incoming arguments: first 6 in registers, the rest on the
-        // stack at 16(%rbp), 24(%rbp), ...
-        for (i, t) in f.param_temps.iter().enumerate() {
-            if i < 6 {
-                self.mov_reg_to_slot(ARG_REGS[i], *t);
-            } else {
-                let off = 16 + 8 * (i - 6);
-                self.mem_rbp(&[0x8B], RAX, off as i32);
-                self.mov_reg_to_slot(RAX, *t);
+        // stack at 16(%rbp), 24(%rbp), ... B0a: a struct/tuple
+        // return's hidden out-pointer arrives as an extra last
+        // argument, after all declared parameters. Slots first, then
+        // the registers (they may trade places), then the stack ones.
+        let homed = |t: Temp| plan.home.get(t as usize) == Some(&true);
+        let incoming: Vec<(usize, Temp)> = f
+            .param_temps
+            .iter()
+            .chain(f.ret_ptr_temp.iter())
+            .copied()
+            .enumerate()
+            .filter(|(_, t)| !plan.dead_params.contains(t))
+            .collect();
+        let mut moves = Vec::new();
+        for &(i, t) in incoming.iter().filter(|(i, _)| *i < 6) {
+            if self.reg_of(t).is_none() || homed(t) {
+                self.mem_rbp(&[0x89], ARG_REGS[i], Self::slot_disp(t));
+            }
+            if let Some(r) = self.reg_of(t) {
+                moves.push((ARG_REGS[i], r));
             }
         }
-        // B0a: a struct/tuple return's hidden out-pointer arrives as
-        // an extra last argument, after all declared parameters.
-        if let Some(t) = f.ret_ptr_temp {
-            let i = f.param_temps.len();
-            if i < 6 {
-                self.mov_reg_to_slot(ARG_REGS[i], t);
-            } else {
-                let off = 16 + 8 * (i - 6);
-                self.mem_rbp(&[0x8B], RAX, off as i32);
-                self.mov_reg_to_slot(RAX, t);
+        self.move_regs(moves);
+        for &(i, t) in incoming.iter().filter(|(i, _)| *i >= 6) {
+            let off = 16 + 8 * (i - 6);
+            self.mem_rbp(&[0x8B], RAX, off as i32);
+            self.mov_reg_to_slot(RAX, t);
+            if self.reg_of(t).is_some() && homed(t) {
+                self.mem_rbp(&[0x89], RAX, Self::slot_disp(t));
             }
         }
+        self.last_store = None;
         // Peephole: an integer comparison only read by the
         // conditional jump right after it becomes `cmp; jcc` (no
         // setcc/movzx/store/reload/test), an element address only
         // read by the load/store right after it one indexed `mov`;
         // see `regalloc::Shortcuts`.
         let mut i = 0;
+        let mut dests = Vec::new();
         while i < f.instrs.len() {
-            let spill = around.get(&i);
-            if let Some(list) = spill {
-                for (t, r) in list {
-                    self.mem_rbp(&[0x89], *r, Self::slot_disp(*t)); // home slot <- reg
-                }
+            for (t, r) in plan.before.get(&i).into_iter().flatten() {
+                self.mem_rbp(&[0x89], *r, Self::slot_disp(*t)); // home slot <- reg
             }
             if sc.idx[i] {
                 let at = match &f.instrs[i] {
@@ -3083,13 +3219,20 @@ impl Emitter {
                         let d = self.def_reg(*dest, RAX);
                         self.mem_elem(&[0x8B], d, at);
                         self.def_done(*dest, d);
+                        self.store_home(&plan.home, *dest);
                     }
                     IrInstr::Store { src, .. } => {
                         if let Some(v) = self.imm_of(*src) {
                             self.mem_elem(&[0xC7], 0, at);
                             self.u32(v as u32);
                         } else {
-                            let s = self.use_reg(*src, RCX);
+                            let mut at = at;
+                            if self.reg_of(*src).is_none() && at.1 == Some(RDX) {
+                                // RDX is needed for the value.
+                                self.mem_elem(&[0x8D], RAX, at);
+                                at = (RAX, None, 0);
+                            }
+                            let s = self.use_reg(*src, RDX);
                             self.mem_elem(&[0x89], s, at);
                         }
                     }
@@ -3120,8 +3263,23 @@ impl Emitter {
                     continue;
                 }
             }
-            self.emit_instr(prog, idx, &f.instrs[i]);
-            if let Some(list) = spill {
+            if crate::regalloc::in_slots(&f.instrs[i]) {
+                // Runtime helpers may change every register: operands
+                // and result are in their home slots here.
+                let ra = std::mem::take(&mut self.ra);
+                self.emit_instr(prog, idx, &f.instrs[i]);
+                self.ra = ra;
+            } else {
+                self.emit_instr(prog, idx, &f.instrs[i]);
+                if !plan.home.is_empty() {
+                    dests.clear();
+                    crate::opt::defs(&f.instrs[i], &mut dests);
+                    for t in &dests {
+                        self.store_home(&plan.home, *t);
+                    }
+                }
+            }
+            if let Some(list) = plan.after.get(&i) {
                 for (t, r) in list {
                     self.mem_rbp(&[0x8B], *r, Self::slot_disp(*t)); // reg <- home slot
                 }
@@ -3137,6 +3295,12 @@ impl Emitter {
     fn emit_instr(&mut self, prog: &IrProgram, f: usize, ins: &IrInstr) {
         match ins {
             IrInstr::Const { dest, .. } if self.imm_of(*dest).is_some() => {}
+            IrInstr::Const { dest, val }
+                if self.reg_of(*dest).is_none() && i32::try_from(*val).is_ok() =>
+            {
+                self.mem_rbp(&[0xC7], 0, Self::slot_disp(*dest)); // movq $val, slot
+                self.u32(*val as u32);
+            }
             IrInstr::Const { dest, val } => {
                 let r = self.def_reg(*dest, RAX);
                 self.mov_const(r, *val);
@@ -3188,20 +3352,15 @@ impl Emitter {
                 rhs,
             } => self.emit_bin(*dest, *op, *lhs, *rhs),
             IrInstr::Un { dest, op, src } => match op {
-                IrUnOp::Neg => {
-                    self.mov_slot_to_reg(*src, RAX);
-                    self.reg_op(&[0xF7], 3, RAX); // neg %rax
-                    self.mov_reg_to_slot(RAX, *dest);
-                }
-                IrUnOp::NotBool => {
-                    self.mov_slot_to_reg(*src, RAX);
-                    self.imm8_reg(6, RAX, 1); // xor $1, %rax
-                    self.mov_reg_to_slot(RAX, *dest);
-                }
-                IrUnOp::NotInt => {
-                    self.mov_slot_to_reg(*src, RAX);
-                    self.reg_op(&[0xF7], 2, RAX); // not %rax
-                    self.mov_reg_to_slot(RAX, *dest);
+                IrUnOp::Neg | IrUnOp::NotBool | IrUnOp::NotInt => {
+                    let d = self.def_reg(*dest, RAX);
+                    self.mov_slot_to_reg(*src, d);
+                    match op {
+                        IrUnOp::Neg => self.reg_op(&[0xF7], 3, d), // neg %d
+                        IrUnOp::NotBool => self.imm8_reg(6, d, 1), // xor $1, %d
+                        _ => self.reg_op(&[0xF7], 2, d),           // not %d
+                    }
+                    self.def_done(*dest, d);
                 }
                 IrUnOp::NegFloat => {
                     // `-x` flips the sign bit (so `-0.0` is -0.0,
@@ -3281,7 +3440,7 @@ impl Emitter {
             }
             IrInstr::Store { addr, src } => {
                 let a = self.use_reg(*addr, RAX);
-                self.store_temp(*src, a, 0, RCX); // mov src, (%a)
+                self.store_temp(*src, a, 0, RDX); // mov src, (%a)
             }
             IrInstr::LoadOff { dest, base, offset } => {
                 // B0a: dest = *(base + offset).
@@ -3293,7 +3452,7 @@ impl Emitter {
             IrInstr::StoreOff { base, offset, src } => {
                 // B0a: *(base + offset) = src.
                 let b = self.use_reg(*base, RAX);
-                self.store_temp(*src, b, *offset as i32, RCX);
+                self.store_temp(*src, b, *offset as i32, RDX);
             }
             IrInstr::AddrOf { dest, src } => {
                 self.mem_rbp(&[0x8D], RAX, Self::slot_disp(*src));
@@ -3684,6 +3843,25 @@ impl Emitter {
                 } else {
                     (lhs, rhs)
                 };
+                // slot = slot op x: straight on the slot.
+                if dest == lhs && op != IrBinOp::Mul && self.only_in_slot(dest) {
+                    let (ext, store) = match op {
+                        IrBinOp::Add => (0, 0x01),
+                        IrBinOp::BitOr => (1, 0x09),
+                        IrBinOp::BitAnd => (4, 0x21),
+                        IrBinOp::Sub => (5, 0x29),
+                        _ => (6, 0x31),
+                    };
+                    let slot = Self::slot_disp(dest);
+                    match self.imm_of(rhs) {
+                        Some(v) => self.imm_slot(ext, slot, v),
+                        None => {
+                            let r = self.use_reg(rhs, RAX);
+                            self.mem_rbp(&[store], r, slot);
+                        }
+                    }
+                    return;
+                }
                 // reg +/- constant into another register: lea.
                 if let (IrBinOp::Add | IrBinOp::Sub, Some(l), Some(v)) =
                     (op, self.reg_of(lhs), self.imm_of(rhs))
@@ -3693,6 +3871,41 @@ impl Emitter {
                     if let (true, Some(v)) = (d != l, v) {
                         self.mem_base(&[0x8D], d, l, v);
                         self.def_done(dest, d);
+                        return;
+                    }
+                }
+                // Multiply by a constant: shift, or lea for 3, 5, 9.
+                if let (IrBinOp::Mul, Some(v)) = (op, self.imm_of(rhs)) {
+                    let d = self.def_reg(dest, RAX);
+                    if v > 1 && v.count_ones() == 1 {
+                        self.mov_slot_to_reg(lhs, d);
+                        self.shift_imm8(4, d, v.trailing_zeros() as u8);
+                        self.def_done(dest, d);
+                        return;
+                    }
+                    if let Some(scale) = [3, 5, 9].iter().position(|x| *x == v) {
+                        let l = self.use_reg(lhs, RAX);
+                        self.mem_sib(&[0x8D], d, l, l, scale as u8 + 1, 0);
+                        self.def_done(dest, d);
+                        return;
+                    }
+                    if self.reg_of(lhs).is_some() || self.imm_of(lhs).is_none() {
+                        // imul $v, r/m, %d
+                        match self.reg_of(lhs) {
+                            Some(l) => self.rr(&[0x69], d, l),
+                            None => self.mem_rbp(&[0x69], d, Self::slot_disp(lhs)),
+                        }
+                        self.u32(v as u32);
+                        self.def_done(dest, d);
+                        return;
+                    }
+                }
+                // reg + reg into a third register: lea.
+                if let (IrBinOp::Add, Some(l), Some(r), Some(d)) =
+                    (op, self.reg_of(lhs), self.reg_of(rhs), self.reg_of(dest))
+                {
+                    if d != l && d != r {
+                        self.mem_sib(&[0x8D], d, l, r, 0, 0);
                         return;
                     }
                 }
@@ -4352,9 +4565,7 @@ impl Emitter {
             self.mov_slot_to_reg(*arg, RAX);
             self.push_reg(RAX);
         }
-        for (i, arg) in args.iter().take(6).enumerate() {
-            self.mov_slot_to_reg(*arg, ARG_REGS[i]);
-        }
+        self.place_args(args);
         self.call_sym(name);
         let cleanup = n_stack * 8 + pad;
         if cleanup > 0 {
@@ -4385,9 +4596,7 @@ impl Emitter {
             self.mov_slot_to_reg(*arg, RAX);
             self.push_reg(RAX);
         }
-        for (i, arg) in args.iter().take(6).enumerate() {
-            self.mov_slot_to_reg(*arg, ARG_REGS[i]);
-        }
+        self.place_args(args);
         self.mov_slot_to_reg(fn_ptr, RAX);
         self.bytes(&[0xFF, 0xD0]); // call *%rax
         let cleanup = n_stack * 8 + pad;

@@ -36,9 +36,6 @@ use std::collections::HashMap;
 
 /// Optimise a whole program in place.
 pub fn optimise(prog: &mut IrProgram) {
-    for f in &mut prog.fns {
-        optimise_fn(f);
-    }
     // Fresh label ids for inlining must not collide with
     // existing ones (labels are program-unique from
     // lowering).
@@ -59,6 +56,9 @@ pub fn optimise(prog: &mut IrProgram) {
             }
         }
     }
+    for f in &mut prog.fns {
+        optimise_fn(f, &mut next_label);
+    }
     for _ in 0..3 {
         let changed = inline_round(prog, &mut next_label);
         if changed.iter().all(|c| !*c) {
@@ -66,7 +66,7 @@ pub fn optimise(prog: &mut IrProgram) {
         }
         for (f, c) in prog.fns.iter_mut().zip(changed.iter()) {
             if *c {
-                optimise_fn(f);
+                optimise_fn(f, &mut next_label);
             }
         }
     }
@@ -76,10 +76,12 @@ pub fn optimise(prog: &mut IrProgram) {
     for f in &mut prog.fns {
         panic_layout(f);
         rotate_loops(f, &mut next_label);
+        crate::webs::split(f);
     }
 }
 
-fn optimise_fn(f: &mut IrFn) {
+fn optimise_fn(f: &mut IrFn, next_label: &mut LabelId) {
+    crate::webs::split(f);
     // Fixed point, bounded: each round must shrink the
     // instruction list or change it; stop when a round
     // changes nothing (tracked by instruction count + a
@@ -88,7 +90,9 @@ fn optimise_fn(f: &mut IrFn) {
         let before = fingerprint(&f.instrs);
         local_simplify(f);
         bounds_check_elim(f);
+        crate::gvn::run(f, next_label);
         licm(f);
+        crate::gvn::hoist(f);
         copy_back_elim(f);
         remove_unreachable(f);
         thread_jumps(f);
@@ -403,7 +407,7 @@ pub fn uses(ins: &IrInstr, out: &mut Vec<Temp>) {
 /// `AddrOf`'s source (the slot's identity is the value),
 /// `Drop`'s source (the slot is zeroed), and `VecPush`'s
 /// Vec temp (the slot is rewritten) are never rewritten.
-fn map_uses(ins: &mut IrInstr, f: &dyn Fn(Temp) -> Temp) {
+pub fn map_uses(ins: &mut IrInstr, f: &dyn Fn(Temp) -> Temp) {
     match ins {
         IrInstr::Copy { src, .. }
         | IrInstr::Un { src, .. }
@@ -531,7 +535,7 @@ fn map_uses(ins: &mut IrInstr, f: &dyn Fn(Temp) -> Temp) {
 
 /// True when the instruction can write through a pointer or
 /// otherwise invalidate facts about temps (V4.9.md §2).
-fn is_barrier(ins: &IrInstr) -> bool {
+pub fn is_barrier(ins: &IrInstr) -> bool {
     matches!(
         ins,
         IrInstr::Call { .. }
@@ -584,7 +588,7 @@ fn is_pure(ins: &IrInstr) -> bool {
 
 // ---------- stage 1: local simplify ----------
 
-fn const_binop(op: IrBinOp, l: i64, r: i64) -> Option<i64> {
+pub fn const_binop(op: IrBinOp, l: i64, r: i64) -> Option<i64> {
     use IrBinOp::*;
     Some(match op {
         Add => l.wrapping_add(r),
@@ -897,7 +901,7 @@ fn local_simplify(f: &mut IrFn) {
 
 // ---------- unreachable / jump threading / DCE ----------
 
-fn label_positions(instrs: &[IrInstr]) -> HashMap<LabelId, usize> {
+pub fn label_positions(instrs: &[IrInstr]) -> HashMap<LabelId, usize> {
     let mut map = HashMap::new();
     for (i, ins) in instrs.iter().enumerate() {
         if let IrInstr::Label(l) = ins {
@@ -1257,14 +1261,15 @@ fn dead_code_elim(f: &mut IrFn) {
 // callee stay exactly where they were relative to its own
 // control flow, so ownership semantics are preserved.
 //
-// Eligibility: at most 12 instructions (48 with a single
-// call site), not main/kernel_main, not a synthesized
+// Eligibility: size limit by call sites and loops (see
+// `inline_eligible`), not main/kernel_main, not a synthesized
 // async/dyn function, no Asm/Exit, and caller/callee in
 // different SCCs of the call graph (no recursion cycles).
-// Budget: at most 3 rounds, a caller grows by at most 192
-// inlined instructions per round. (Tuned on the compiler
-// itself: larger thresholds doubled the stage-2 binary
-// and slowed the self-build.)
+// Budget: at most 3 rounds, a caller grows by at most 400
+// inlined instructions per round. (Measured on the
+// self-hosted compiler: binary 17% larger, self-build 6%
+// faster than with 12/48/192 and the older allocator;
+// docs/design/REGALLOC-V2.md.)
 
 fn call_graph(prog: &IrProgram) -> (HashMap<String, usize>, Vec<Vec<usize>>) {
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -1339,20 +1344,100 @@ fn scc_ids(adj: &[Vec<usize>]) -> Vec<usize> {
     comp
 }
 
-fn inline_eligible(f: &IrFn, sites: usize) -> bool {
+fn inline_eligible(f: &IrFn, sites: usize, hot: bool) -> bool {
     if f.name == "main" || f.name == "kernel_main" {
         return false;
     }
     if f.name.starts_with("__async") || f.name.starts_with("__dyn_drop") {
         return false;
     }
-    let limit = if sites <= 1 { 48 } else { 12 };
+    // A body with one call site moves instead of growing the program; a
+    // call in a loop is worth some growth.
+    let limit = match (sites, hot) {
+        (0..=1, _) => 160,
+        (2..=3, true) => 120,
+        (_, true) => 24,
+        _ => 12,
+    };
     if f.instrs.len() > limit || f.instrs.is_empty() {
         return false;
     }
     !f.instrs
         .iter()
         .any(|i| matches!(i, IrInstr::Asm { .. } | IrInstr::Exit { .. }))
+}
+
+/// Which instructions lie between a label and a jump back to it.
+fn loop_instrs(instrs: &[IrInstr]) -> Vec<bool> {
+    let labels = label_positions(instrs);
+    let mut until = vec![0usize; instrs.len()];
+    for (i, ins) in instrs.iter().enumerate() {
+        if let IrInstr::Jump { label }
+        | IrInstr::JumpIf { label, .. }
+        | IrInstr::JumpIfNot { label, .. } = ins
+        {
+            if let Some(&h) = labels.get(label) {
+                if h < i {
+                    until[h] = until[h].max(i);
+                }
+            }
+        }
+    }
+    let mut end = 0;
+    (0..instrs.len())
+        .map(|i| {
+            end = end.max(until[i]);
+            i < end
+        })
+        .collect()
+}
+
+/// Rewrite the written temp through `f` (not the ones `VecPush` and
+/// `Drop` change in place).
+pub fn map_def(ins: &mut IrInstr, f: &dyn Fn(Temp) -> Temp) {
+    match ins {
+        IrInstr::Const { dest, .. }
+        | IrInstr::FloatConst { dest, .. }
+        | IrInstr::IntToFloat { dest, .. }
+        | IrInstr::FloatToInt { dest, .. }
+        | IrInstr::FloatToFloat { dest, .. }
+        | IrInstr::StrConst { dest, .. }
+        | IrInstr::Copy { dest, .. }
+        | IrInstr::Bin { dest, .. }
+        | IrInstr::Un { dest, .. }
+        | IrInstr::Load { dest, .. }
+        | IrInstr::LoadOff { dest, .. }
+        | IrInstr::AddrOf { dest, .. }
+        | IrInstr::FnAddr { dest, .. }
+        | IrInstr::VTableAddr { dest, .. }
+        | IrInstr::StrFrom { dest, .. }
+        | IrInstr::BoxNew { dest, .. }
+        | IrInstr::IndexAddr { dest, .. }
+        | IrInstr::StrLen { dest, .. }
+        | IrInstr::VecNew { dest }
+        | IrInstr::VecLen { dest, .. }
+        | IrInstr::VecData { dest, .. }
+        | IrInstr::VecIndexAddr { dest, .. }
+        | IrInstr::SliceNew { dest, .. }
+        | IrInstr::SliceLen { dest, .. }
+        | IrInstr::SliceData { dest, .. }
+        | IrInstr::SliceIndexAddr { dest, .. }
+        | IrInstr::EnumNew { dest, .. }
+        | IrInstr::EnumTag { dest, .. }
+        | IrInstr::EnumPayload { dest, .. }
+        | IrInstr::EnumNewMulti { dest, .. }
+        | IrInstr::StrIndex { dest, .. }
+        | IrInstr::SliceOfArray { dest, .. }
+        | IrInstr::LoadSized { dest, .. }
+        | IrInstr::VolatileLoad { dest, .. }
+        | IrInstr::Simd { dest, .. } => *dest = f(*dest),
+        IrInstr::Call { dest, .. } | IrInstr::DynCall { dest, .. } => {
+            if let Some(d) = dest {
+                *d = f(*d);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Offset every temp in an instruction by `base` and remap
@@ -1399,50 +1484,7 @@ fn remap_instr(
         }
         _ => {}
     }
-    // Dest temp.
-    match &mut out {
-        IrInstr::Const { dest, .. }
-        | IrInstr::FloatConst { dest, .. }
-        | IrInstr::IntToFloat { dest, .. }
-        | IrInstr::FloatToInt { dest, .. }
-        | IrInstr::FloatToFloat { dest, .. }
-        | IrInstr::StrConst { dest, .. }
-        | IrInstr::Copy { dest, .. }
-        | IrInstr::Bin { dest, .. }
-        | IrInstr::Un { dest, .. }
-        | IrInstr::Load { dest, .. }
-        | IrInstr::LoadOff { dest, .. }
-        | IrInstr::AddrOf { dest, .. }
-        | IrInstr::FnAddr { dest, .. }
-        | IrInstr::VTableAddr { dest, .. }
-        | IrInstr::StrFrom { dest, .. }
-        | IrInstr::BoxNew { dest, .. }
-        | IrInstr::IndexAddr { dest, .. }
-        | IrInstr::StrLen { dest, .. }
-        | IrInstr::VecNew { dest }
-        | IrInstr::VecLen { dest, .. }
-        | IrInstr::VecData { dest, .. }
-        | IrInstr::VecIndexAddr { dest, .. }
-        | IrInstr::SliceNew { dest, .. }
-        | IrInstr::SliceLen { dest, .. }
-        | IrInstr::SliceData { dest, .. }
-        | IrInstr::SliceIndexAddr { dest, .. }
-        | IrInstr::EnumNew { dest, .. }
-        | IrInstr::EnumTag { dest, .. }
-        | IrInstr::EnumPayload { dest, .. }
-        | IrInstr::EnumNewMulti { dest, .. }
-        | IrInstr::StrIndex { dest, .. }
-        | IrInstr::SliceOfArray { dest, .. }
-        | IrInstr::LoadSized { dest, .. }
-        | IrInstr::VolatileLoad { dest, .. }
-        | IrInstr::Simd { dest, .. } => *dest += base,
-        IrInstr::Call { dest, .. } | IrInstr::DynCall { dest, .. } => {
-            if let Some(d) = dest {
-                *d += base;
-            }
-        }
-        _ => {}
-    }
+    map_def(&mut out, &|t| t + base);
     // Labels.
     let mut remap_label = |l: &mut LabelId| {
         let fresh = *labels.entry(*l).or_insert_with(|| {
@@ -1469,11 +1511,14 @@ fn inline_round(prog: &mut IrProgram, next_label: &mut LabelId) -> Vec<bool> {
     let comp = scc_ids(&adj);
     // Call-site counts per callee.
     let mut sites = vec![0usize; prog.fns.len()];
+    let mut hot = vec![false; prog.fns.len()];
     for f in &prog.fns {
-        for ins in &f.instrs {
+        let in_loop = loop_instrs(&f.instrs);
+        for (i, ins) in f.instrs.iter().enumerate() {
             if let IrInstr::Call { name, .. } = ins {
                 if let Some(&j) = index.get(name) {
                     sites[j] += 1;
+                    hot[j] |= in_loop[i];
                 }
             }
         }
@@ -1484,7 +1529,7 @@ fn inline_round(prog: &mut IrProgram, next_label: &mut LabelId) -> Vec<bool> {
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            if inline_eligible(f, sites[i]) {
+            if inline_eligible(f, sites[i], hot[i]) {
                 Some(f.clone())
             } else {
                 None
@@ -1493,7 +1538,7 @@ fn inline_round(prog: &mut IrProgram, next_label: &mut LabelId) -> Vec<bool> {
         .collect();
     let mut changed = vec![false; prog.fns.len()];
     for caller_idx in 0..prog.fns.len() {
-        let mut budget: usize = 192;
+        let mut budget: usize = 400;
         let mut i = 0;
         while i < prog.fns[caller_idx].instrs.len() {
             let (dest, name, args) = match &prog.fns[caller_idx].instrs[i] {

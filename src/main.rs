@@ -14,6 +14,8 @@ mod elf;
 mod expand;
 mod fingerprint;
 mod fmt;
+mod gvn;
+mod webs;
 mod ir;
 mod json;
 mod lexer;
