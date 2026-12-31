@@ -503,11 +503,15 @@ pub fn tc_info_const_ty(info: &ProgramInfo, name: &str) -> i32 {
 // are skipped: they belong to no function's sequence.
 pub fn tc_info_var_ty_by_ordinal(info: &ProgramInfo, fn_name: &str, ordinal: i32) -> i32 {
     let n = info.vartypes.len() / TC_VARTYPE_STRIDE;
+    // Names in `ss` are unique, so compare indices.
+    let mut want = 0;
+    while want < info.ss.len() && (info.ss[want].len() != fn_name.len() || info.ss[want] != fn_name) {
+        want += 1;
+    }
     let mut i = 0;
     let mut seen = 0;
     while i < n {
-        let fidx = info.vartypes[i * TC_VARTYPE_STRIDE + 0];
-        if fidx >= 0 && info.ss[fidx] == fn_name {
+        if info.vartypes[i * TC_VARTYPE_STRIDE + 0] == want {
             if seen == ordinal {
                 return info.vartypes[i * TC_VARTYPE_STRIDE + 3];
             }

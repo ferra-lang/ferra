@@ -2337,6 +2337,10 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     writeln!(out, "    inc %rcx").unwrap();
     writeln!(out, "    and $262143, %rcx").unwrap();
     writeln!(out, "    mov %rcx, ferra_q_head(%rip)").unwrap();
+    writeln!(out, "    lea 15(%rcx), %eax             # header evicted 16 from now").unwrap();
+    writeln!(out, "    and $262143, %eax").unwrap();
+    writeln!(out, "    mov (%rdx,%rax,8), %rax").unwrap();
+    writeln!(out, "    prefetcht0 (%rax)").unwrap();
     writeln!(out, "    decq ferra_q_count(%rip)").unwrap();
     writeln!(out, "    mov (%rsi), %rax").unwrap();
     writeln!(out, "    btr $63, %rax").unwrap();
@@ -2465,6 +2469,10 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     writeln!(out, "    inc %rcx").unwrap();
     writeln!(out, "    and $262143, %rcx").unwrap();
     writeln!(out, "    mov %rcx, ferra_q_head(%rip)").unwrap();
+    writeln!(out, "    lea 15(%rcx), %eax             # header evicted 16 from now").unwrap();
+    writeln!(out, "    and $262143, %eax").unwrap();
+    writeln!(out, "    mov (%rdx,%rax,8), %rax").unwrap();
+    writeln!(out, "    prefetcht0 (%rax)").unwrap();
     writeln!(out, "    decq ferra_q_count(%rip)").unwrap();
     writeln!(out, "    mov (%rsi), %rax").unwrap();
     writeln!(out, "    btr $63, %rax").unwrap();
@@ -3720,13 +3728,13 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     // ferra_write_bytes(path in %rdi, data in %rsi, len in %rdx):
     // like `ferra_write_to_string`, but `data` points at `len`
     // 8-byte slots (a `Vec<u8>`'s elements, or a `&[u8]` slice's
-    // data) and the low byte of each slot is written, one byte per
-    // `write` syscall. Frame slots (from %rbp): -8 fd,
-    // -16 pathbuf, -24 data, -32 len, -40 i.
+    // data) and the low byte of each slot is written, up to 2048
+    // bytes per `write` syscall. Frame slots (from %rbp): -8 fd,
+    // -16 pathbuf, -24 data, -32 len, -40 i, then the chunk buffer.
     writeln!(out, "ferra_write_bytes:").unwrap();
     writeln!(out, "    push %rbp").unwrap();
     writeln!(out, "    mov %rsp, %rbp").unwrap();
-    writeln!(out, "    sub $48, %rsp").unwrap();
+    writeln!(out, "    sub $2096, %rsp").unwrap();
     writeln!(out, "    mov %rsi, -24(%rbp)            # data").unwrap();
     writeln!(out, "    mov %rdx, -32(%rbp)            # len").unwrap();
     writeln!(out, "    call ferra_path_to_cstr").unwrap();
@@ -3742,19 +3750,29 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     writeln!(out, "    movq $0, -40(%rbp)             # i = 0").unwrap();
     writeln!(out, ".Lfwb_loop:").unwrap();
     writeln!(out, "    mov -40(%rbp), %rax            # i").unwrap();
-    writeln!(out, "    cmp -32(%rbp), %rax").unwrap();
-    writeln!(out, "    jae .Lfwb_done                 # i >= len").unwrap();
-    writeln!(out, "    mov -8(%rbp), %rdi             # fd").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdx            # len").unwrap();
+    writeln!(out, "    sub %rax, %rdx                 # bytes left").unwrap();
+    writeln!(out, "    jbe .Lfwb_done                 # i >= len").unwrap();
+    writeln!(out, "    cmp $2048, %rdx").unwrap();
+    writeln!(out, "    jbe .Lfwb_size").unwrap();
+    writeln!(out, "    mov $2048, %edx").unwrap();
+    writeln!(out, ".Lfwb_size:").unwrap();
     writeln!(out, "    mov -24(%rbp), %rsi            # data + i*8").unwrap();
-    writeln!(out, "    mov -40(%rbp), %rcx").unwrap();
-    writeln!(out, "    shl $3, %rcx").unwrap();
-    writeln!(out, "    add %rcx, %rsi").unwrap();
-    writeln!(out, "    mov $1, %rdx                   # count = 1").unwrap();
+    writeln!(out, "    lea (%rsi,%rax,8), %rsi").unwrap();
+    writeln!(out, "    xor %ecx, %ecx").unwrap();
+    writeln!(out, ".Lfwb_pack:").unwrap();
+    writeln!(out, "    mov (%rsi,%rcx,8), %al         # low byte of each slot").unwrap();
+    writeln!(out, "    mov %al, (%rsp,%rcx)").unwrap();
+    writeln!(out, "    inc %rcx").unwrap();
+    writeln!(out, "    cmp %rdx, %rcx").unwrap();
+    writeln!(out, "    jb .Lfwb_pack").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # fd").unwrap();
+    writeln!(out, "    mov %rsp, %rsi                 # chunk").unwrap();
     writeln!(out, "    mov $1, %rax                   # SYS_write").unwrap();
     writeln!(out, "    syscall").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jle .Lfwb_write_err").unwrap();
-    writeln!(out, "    addq $1, -40(%rbp)             # i += 1").unwrap();
+    writeln!(out, "    add %rax, -40(%rbp)            # i += bytes written").unwrap();
     writeln!(out, "    jmp .Lfwb_loop").unwrap();
     writeln!(out, ".Lfwb_done:").unwrap();
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();
@@ -3797,13 +3815,13 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     // ferra_append_bytes(path in %rdi, data in %rsi, len in %rdx):
     // like `ferra_write_to_string`, but `data` points at `len`
     // 8-byte slots (a `Vec<u8>`'s elements, or a `&[u8]` slice's
-    // data) and the low byte of each slot is written, one byte per
-    // `write` syscall. Frame slots (from %rbp): -8 fd,
-    // -16 pathbuf, -24 data, -32 len, -40 i.
+    // data) and the low byte of each slot is written, up to 2048
+    // bytes per `write` syscall. Frame slots (from %rbp): -8 fd,
+    // -16 pathbuf, -24 data, -32 len, -40 i, then the chunk buffer.
     writeln!(out, "ferra_append_bytes:").unwrap();
     writeln!(out, "    push %rbp").unwrap();
     writeln!(out, "    mov %rsp, %rbp").unwrap();
-    writeln!(out, "    sub $48, %rsp").unwrap();
+    writeln!(out, "    sub $2096, %rsp").unwrap();
     writeln!(out, "    mov %rsi, -24(%rbp)            # data").unwrap();
     writeln!(out, "    mov %rdx, -32(%rbp)            # len").unwrap();
     writeln!(out, "    call ferra_path_to_cstr").unwrap();
@@ -3819,19 +3837,29 @@ fn emit_runtime(out: &mut String, freestanding: bool) {
     writeln!(out, "    movq $0, -40(%rbp)             # i = 0").unwrap();
     writeln!(out, ".Lfab_loop:").unwrap();
     writeln!(out, "    mov -40(%rbp), %rax            # i").unwrap();
-    writeln!(out, "    cmp -32(%rbp), %rax").unwrap();
-    writeln!(out, "    jae .Lfab_done                 # i >= len").unwrap();
-    writeln!(out, "    mov -8(%rbp), %rdi             # fd").unwrap();
+    writeln!(out, "    mov -32(%rbp), %rdx            # len").unwrap();
+    writeln!(out, "    sub %rax, %rdx                 # bytes left").unwrap();
+    writeln!(out, "    jbe .Lfab_done                 # i >= len").unwrap();
+    writeln!(out, "    cmp $2048, %rdx").unwrap();
+    writeln!(out, "    jbe .Lfab_size").unwrap();
+    writeln!(out, "    mov $2048, %edx").unwrap();
+    writeln!(out, ".Lfab_size:").unwrap();
     writeln!(out, "    mov -24(%rbp), %rsi            # data + i*8").unwrap();
-    writeln!(out, "    mov -40(%rbp), %rcx").unwrap();
-    writeln!(out, "    shl $3, %rcx").unwrap();
-    writeln!(out, "    add %rcx, %rsi").unwrap();
-    writeln!(out, "    mov $1, %rdx                   # count = 1").unwrap();
+    writeln!(out, "    lea (%rsi,%rax,8), %rsi").unwrap();
+    writeln!(out, "    xor %ecx, %ecx").unwrap();
+    writeln!(out, ".Lfab_pack:").unwrap();
+    writeln!(out, "    mov (%rsi,%rcx,8), %al         # low byte of each slot").unwrap();
+    writeln!(out, "    mov %al, (%rsp,%rcx)").unwrap();
+    writeln!(out, "    inc %rcx").unwrap();
+    writeln!(out, "    cmp %rdx, %rcx").unwrap();
+    writeln!(out, "    jb .Lfab_pack").unwrap();
+    writeln!(out, "    mov -8(%rbp), %rdi             # fd").unwrap();
+    writeln!(out, "    mov %rsp, %rsi                 # chunk").unwrap();
     writeln!(out, "    mov $1, %rax                   # SYS_write").unwrap();
     writeln!(out, "    syscall").unwrap();
     writeln!(out, "    test %rax, %rax").unwrap();
     writeln!(out, "    jle .Lfab_write_err").unwrap();
-    writeln!(out, "    addq $1, -40(%rbp)             # i += 1").unwrap();
+    writeln!(out, "    add %rax, -40(%rbp)            # i += bytes written").unwrap();
     writeln!(out, "    jmp .Lfab_loop").unwrap();
     writeln!(out, ".Lfab_done:").unwrap();
     writeln!(out, "    mov -8(%rbp), %rdi             # close(fd)").unwrap();

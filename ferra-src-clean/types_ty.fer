@@ -151,9 +151,10 @@ pub fn ty_is_simd_name(name: &str) -> bool {
 // Names are compared by VALUE, so two equal names always share
 // one index and `Ty::Named` name equality is an index compare.
 pub fn ty_ss_intern(ss: &mut Vec<String>, s: &str) -> i32 {
+    let n = s.len();
     let mut i = 0;
     while i < ss.len() {
-        if ss[i] == s {
+        if ss[i].len() == n && ss[i] == s {
             return i;
         }
         i += 1;

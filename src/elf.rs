@@ -66,6 +66,10 @@ const CC_JBE: u8 = 0x86;
 const CC_JA: u8 = 0x87;
 const CC_JS: u8 = 0x88;
 const CC_JNS: u8 = 0x89;
+
+/// Bytes `ferra_write_bytes` hands to the system per call. Under a
+/// page, so the frame needs no stack probe on Windows.
+const WRITE_CHUNK: u32 = 2048;
 /// B0b: `jle` (signed <=), used by the file-writing helpers to
 /// catch a `write` syscall returning 0 or a negative errno.
 const CC_JLE: u8 = 0x8E;
@@ -5575,6 +5579,14 @@ impl Emitter {
         self.mov_imm32_reg(RCX, 0);
         self.local(evdone);
         self.store_rip(RCX, "ferra_q_head");
+        // The evicted block was freed 4 MiB of frees ago, so its
+        // header is out of the cache: ask for the one that leaves
+        // 16 evictions from now. Ring slots past the tail hold 0 or
+        // an old block, and a prefetch of either cannot fault.
+        self.bytes(&[0x8D, 0x41, 0x0F]); // lea 15(%rcx), %eax
+        self.bytes(&[0x25, 0xFF, 0xFF, 0x03, 0x00]); // and $262143, %eax
+        self.mem_index(0x8B, RAX, RDX, RAX); // mov (%rdx,%rax,8), %rax
+        self.bytes(&[0x0F, 0x18, 0x08]); // prefetcht0 (%rax)
         self.mem_rip_incdec(1, "ferra_q_count"); // decq
         self.mem_base(&[0x8B], RAX, RSI, 0); // evicted total (marked)
         self.bit_imm(6, RAX, 63);
@@ -12698,10 +12710,10 @@ impl Emitter {
     }
 
     /// Windows: `ferra_write_bytes(path in %rdi, data in %rsi,
-    /// len in %rdx) -> %rax` — same contract as Linux (one byte
-    /// per `WriteFile` call, from the low byte of each 8-byte
-    /// slot — the slot address itself is the buffer). Frame slots:
-    /// -8 handle, -16 pathbuf, -24 data, -32 len, -40 i, -48 count.
+    /// len in %rdx) -> %rax` — same contract as Linux, with
+    /// up to `WRITE_CHUNK` bytes per `WriteFile` call. Frame slots:
+    /// -8 handle, -16 pathbuf, -24 data, -32 len, -40 i, -48 count,
+    /// then the chunk buffer.
     fn emit_write_bytes_windows(&mut self, append: bool) {
         let (l_loop, l_done, l_open, l_write) = if append {
             ("wab_loop", "wab_done", "wab_open_err", "wab_write_err")
@@ -12715,7 +12727,7 @@ impl Emitter {
         });
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
-        self.imm8_reg(5, RSP, 48); // sub $48, %rsp
+        self.write_chunk_frame();
         self.mem_rbp(&[0x89], RSI, -24); // mov %rsi, -24(%rbp) (data)
         self.mem_rbp(&[0x89], RDX, -32); // mov %rdx, -32(%rbp) (len)
         self.call_sym("ferra_path_to_cstr");
@@ -12733,15 +12745,10 @@ impl Emitter {
         self.mem_rbp(&[0xC7], 0, -40);
         self.u32(0); // movq $0, -40(%rbp) (i)
         self.local(l_loop);
-        self.mem_rbp(&[0x8B], RAX, -40); // i
-        self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax
-        self.jcc_local(CC_JAE, l_done); // i >= len
+        self.pack_write_chunk(l_done); // buffer in %rdi, size in %rdx
+        self.rr(&[0x89], RDX, R8); // nNumberOfBytesToWrite
+        self.rr(&[0x89], RDI, RDX); // lpBuffer
         self.mem_rbp(&[0x8B], RCX, -8); // hFile
-        self.mem_rbp(&[0x8B], RDX, -24); // data
-        self.mem_rbp(&[0x8B], RAX, -40); // i
-        self.shift_imm8(4, RAX, 3); // shl $3, %rax (i * 8)
-        self.rr(&[0x01], RAX, RDX); // add %rax, %rdx (data + i*8)
-        self.mov_imm32_reg(R8, 1); // nNumberOfBytesToWrite = 1
         self.mem_rbp(&[0x8D], R9, -48); // lea -48(%rbp), %r9 (&count)
         self.win_prologue(1);
         self.mov_imm32_rsp(32, 0); // lpOverlapped = NULL
@@ -12752,7 +12759,7 @@ impl Emitter {
         self.zext_eax(); // zero-extend it — see `zext_eax`)
         self.rr(&[0x85], RAX, RAX);
         self.jcc_local(CC_JE, l_write);
-        self.mem_rbp(&[0xFF], 0, -40); // incq -40(%rbp) (i += 1)
+        self.mem_rbp(&[0x01], RAX, -40); // i += count
         self.jmp_local(l_loop);
         self.local(l_done);
         self.mem_rbp(&[0x8B], RDI, -8); // CloseHandle(handle)
@@ -13033,12 +13040,46 @@ impl Emitter {
         self.ret();
     }
 
+    /// Frame of `ferra_write_bytes`/`ferra_append_bytes`: 48 bytes
+    /// of slots and the chunk buffer under them.
+    fn write_chunk_frame(&mut self) {
+        self.bytes(&[0x48, 0x81, 0xEC]); // sub $(48 + chunk), %rsp
+        self.u32(48 + WRITE_CHUNK);
+    }
+
+    /// Next chunk of `ferra_write_bytes`: from data (-24), len (-32)
+    /// and i (-40), copy the low bytes of the next slots into the
+    /// frame's buffer. Leaves the buffer in %rdi and its size
+    /// (1..=`WRITE_CHUNK`) in %rdx, or jumps to `l_done` at the end.
+    /// A short write needs nothing special: i moves by what was
+    /// written and the rest is packed again.
+    fn pack_write_chunk(&mut self, l_done: &'static str) {
+        self.mem_rbp(&[0x8B], RAX, -40); // i
+        self.mem_rbp(&[0x8B], RDX, -32); // len
+        self.rr(&[0x29], RAX, RDX); // sub %rax, %rdx (bytes left)
+        self.jcc_local(CC_JBE, l_done); // i >= len
+        self.bytes(&[0x48, 0x81, 0xFA]); // cmp $chunk, %rdx
+        self.u32(WRITE_CHUNK);
+        self.bytes(&[0x76, 0x05, 0xBA]); // jbe +5; mov $chunk, %edx
+        self.u32(WRITE_CHUNK);
+        self.mem_rbp(&[0x8B], RSI, -24); // data
+        self.bytes(&[0x48, 0x8D, 0x34, 0xC6]); // lea (%rsi,%rax,8), %rsi
+        self.bytes(&[0x48, 0x8D, 0x3C, 0x24]); // lea (%rsp), %rdi
+        self.bytes(&[0x31, 0xC9]); // xor %ecx, %ecx
+        self.bytes(&[0x8A, 0x04, 0xCE]); // mov (%rsi,%rcx,8), %al
+        self.bytes(&[0x88, 0x04, 0x0F]); // mov %al, (%rdi,%rcx)
+        self.bytes(&[0x48, 0xFF, 0xC1]); // inc %rcx
+        self.bytes(&[0x48, 0x39, 0xD1]); // cmp %rdx, %rcx
+        self.bytes(&[0x72, 0xF2]); // jb -14 (the first mov)
+    }
+
     /// `ferra_write_bytes(path in %rdi, data in %rsi, len in %rdx)
     /// -> %rax`: like `ferra_write_to_string`, but `data` points
     /// at `len` 8-byte slots (a `Vec<u8>`'s elements, or a `&[u8]`
-    /// slice's data) and the low byte of each slot is written, one
-    /// byte per `write` syscall. Frame slots (from %rbp): -8 fd,
-    /// -16 pathbuf, -24 data, -32 len, -40 i.
+    /// slice's data) and the low byte of each slot is written, up
+    /// to `WRITE_CHUNK` bytes per `write` syscall. Frame slots (from
+    /// %rbp): -8 fd, -16 pathbuf, -24 data, -32 len, -40 i, then the
+    /// chunk buffer from -48 down.
     fn emit_write_bytes(&mut self, append: bool) {
         if self.is_windows() {
             return self.emit_write_bytes_windows(append);
@@ -13055,7 +13096,7 @@ impl Emitter {
         });
         self.b(0x55); // push %rbp
         self.rr(&[0x89], RSP, RBP); // mov %rsp, %rbp
-        self.imm8_reg(5, RSP, 48); // sub $48, %rsp
+        self.write_chunk_frame();
         self.mem_rbp(&[0x89], RSI, -24); // mov %rsi, -24(%rbp) (data)
         self.mem_rbp(&[0x89], RDX, -32); // mov %rdx, -32(%rbp) (len)
         self.call_sym("ferra_path_to_cstr");
@@ -13079,15 +13120,9 @@ impl Emitter {
         self.mem_rbp(&[0xC7], 0, -40);
         self.u32(0); // movq $0, -40(%rbp) (i)
         self.local(l_loop);
-        self.mem_rbp(&[0x8B], RAX, -40); // i
-        self.mem_rbp(&[0x3B], RAX, -32); // cmp -32(%rbp), %rax
-        self.jcc_local(CC_JAE, l_done); // i >= len
+        self.pack_write_chunk(l_done); // buffer in %rdi, size in %rdx
+        self.rr(&[0x89], RDI, RSI); // buffer
         self.mem_rbp(&[0x8B], RDI, -8); // fd
-        self.mem_rbp(&[0x8B], RSI, -24); // data
-        self.mem_rbp(&[0x8B], RCX, -40); // i
-        self.shift_imm8(4, RCX, 3); // shl $3, %rcx (i * 8)
-        self.rr(&[0x01], RCX, RSI); // add %rcx, %rsi (data + i*8)
-        self.mov_imm32_reg(RDX, 1); // count = 1
         if self.is_macos() {
             self.mac_call("write");
         } else {
@@ -13096,7 +13131,7 @@ impl Emitter {
         }
         self.rr(&[0x85], RAX, RAX);
         self.jcc_local(CC_JLE, l_write);
-        self.mem_rbp(&[0xFF], 0, -40); // incq -40(%rbp) (i += 1)
+        self.mem_rbp(&[0x01], RAX, -40); // i += bytes written
         self.jmp_local(l_loop);
         self.local(l_done);
         self.mem_rbp(&[0x8B], RDI, -8); // close(fd)

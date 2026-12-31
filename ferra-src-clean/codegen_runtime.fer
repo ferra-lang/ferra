@@ -286,6 +286,15 @@ pub fn runtime_quarantine(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk
     x86_mov_imm32_reg(&mut *code, X86_RCX, 0);
     x86_local_add(&mut *ln, &mut *lo, &*code, evdone);
     x86_store_rip(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_RCX, "ferra_q_head");
+    // Ask for the header of the block evicted 16 from now: it
+    // was freed long ago and is out of the cache.
+    let bs = vec![141, 65, 15];
+    x86_raw(&mut *code, &bs);
+    let bs = vec![37, 255, 255, 3, 0];
+    x86_raw(&mut *code, &bs);
+    x86_mem_index(&mut *code, 139, X86_RAX, X86_RDX, X86_RAX);
+    let bs = vec![15, 24, 8];
+    x86_raw(&mut *code, &bs);
     x86_mem_rip_incdec(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, 1, "ferra_q_count");
     x86_mem_base(&mut *code, 139, -1, X86_RAX, X86_RSI, 0);
     x86_bit_imm(&mut *code, 6, X86_RAX, 63);
@@ -1745,9 +1754,10 @@ pub fn runtime_write_to_string(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32
 // `ferra_write_bytes(path in %rdi, data in %rsi, len in
 // %rdx) -> %rax`: like `ferra_write_to_string`, but `data`
 // points at `len` 8-byte slots and the low byte of each
-// slot is written, one byte per `write` syscall. Frame
-// slots (from %rbp): -8 fd, -16 pathbuf, -24 data,
-// -32 len, -40 i.
+// slot is written, up to 2048 bytes per `write` syscall.
+// Frame slots (from %rbp): -8 fd, -16 pathbuf, -24 data,
+// -32 len, -40 i, then the chunk buffer. A short write
+// moves i by what was written and packs the rest again.
 pub fn runtime_write_bytes(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, ln: &mut Vec<String>, lo: &mut Vec<i32>, append: i32) {
     let mut sym = "ferra_write_bytes";
     let mut l_loop = "fwb_loop";
@@ -1766,7 +1776,9 @@ pub fn runtime_write_bytes(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, f
     x86_sym_add(&mut *sn, &mut *so, &*code, sym);
     x86_b(&mut *code, 85);
     x86_rr(&mut *code, 137, -1, X86_RSP, X86_RBP);
-    x86_imm8_reg(&mut *code, 5, X86_RSP, 48);
+    let bs = vec![72, 129, 236];
+    x86_raw(&mut *code, &bs);
+    x86_u32(&mut *code, 2096);
     x86_mem_rbp(&mut *code, 137, -1, X86_RSI, -24);
     x86_mem_rbp(&mut *code, 137, -1, X86_RDX, -32);
     x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, "ferra_path_to_cstr");
@@ -1783,19 +1795,29 @@ pub fn runtime_write_bytes(feros: i32, code: &mut Vec<i32>, fp: &mut Vec<i32>, f
     x86_u32(&mut *code, 0);
     x86_local_add(&mut *ln, &mut *lo, &*code, l_loop);
     x86_mem_rbp(&mut *code, 139, -1, X86_RAX, -40);
-    x86_mem_rbp(&mut *code, 59, -1, X86_RAX, -32);
-    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JAE, l_done);
-    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDX, -32);
+    x86_rr(&mut *code, 41, -1, X86_RAX, X86_RDX);
+    x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JBE, l_done);
+    // cmp $2048, %rdx; jbe +5; mov $2048, %edx
+    let bs = vec![72, 129, 250, 0, 8, 0, 0, 118, 5, 186, 0, 8, 0, 0];
+    x86_raw(&mut *code, &bs);
     x86_mem_rbp(&mut *code, 139, -1, X86_RSI, -24);
-    x86_mem_rbp(&mut *code, 139, -1, X86_RCX, -40);
-    x86_shift_imm8(&mut *code, 4, X86_RCX, 3);
-    x86_rr(&mut *code, 1, -1, X86_RCX, X86_RSI);
-    x86_mov_imm32_reg(&mut *code, X86_RDX, 1);
+    // lea (%rsi,%rax,8), %rsi; xor %ecx, %ecx
+    let bs = vec![72, 141, 52, 198, 49, 201];
+    x86_raw(&mut *code, &bs);
+    // mov (%rsi,%rcx,8), %al; mov %al, (%rsp,%rcx)
+    let bs = vec![138, 4, 206, 136, 4, 12];
+    x86_raw(&mut *code, &bs);
+    // inc %rcx; cmp %rdx, %rcx; jb to the first mov
+    let bs = vec![72, 255, 193, 72, 57, 209, 114, 242];
+    x86_raw(&mut *code, &bs);
+    x86_rr(&mut *code, 137, -1, X86_RSP, X86_RSI);
+    x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);
     x86_mov_imm32_reg(&mut *code, X86_RAX, 1);
     x86_syscall_target(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, feros);
     x86_rr(&mut *code, 133, -1, X86_RAX, X86_RAX);
     x86_jcc_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, X86_CC_JLE, l_write);
-    x86_mem_rbp(&mut *code, 255, -1, 0, -40);
+    x86_mem_rbp(&mut *code, 1, -1, X86_RAX, -40);
     x86_jmp_local(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, l_loop);
     x86_local_add(&mut *ln, &mut *lo, &*code, l_done);
     x86_mem_rbp(&mut *code, 139, -1, X86_RDI, -8);

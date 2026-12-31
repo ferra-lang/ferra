@@ -1,0 +1,59 @@
+// Name lookup over a `Vec<String>`: an open-addressing hash
+// table of indices, built once and then queried, for the
+// places that would otherwise scan every name per lookup
+// (call targets in ir_opt.fer, fixups in codegen_x86.fer).
+// The Rust compiler uses `HashMap` there.
+
+// Hash of the bytes of a name (never negative).
+pub fn name_hash(s: &str) -> i32 {
+    let mut h = 5381;
+    let mut i = 0;
+    while i < s.len() {
+        h = (h * 33 + s[i] as i32) & 1073741823;
+        i += 1;
+    }
+    return h;
+}
+
+// Slots hold index + 1, 0 = empty. A power of two of slots,
+// at least twice the number of names. The first of several
+// equal names wins, as in a scan from the front.
+pub fn name_table(names: &Vec<String>) -> Vec<i32> {
+    let mut cap = 16;
+    while cap < names.len() * 2 {
+        cap *= 2;
+    }
+    let mut tab: Vec<i32> = Vec::new();
+    tab.reserve(cap);
+    let mut k = 0;
+    while k < cap {
+        tab.push(0);
+        k += 1;
+    }
+    let mut f = 0;
+    while f < names.len() {
+        let mut h = name_hash(&names[f]) & (cap - 1);
+        while tab[h] > 0 && names[tab[h] - 1] != names[f] {
+            h = (h + 1) & (cap - 1);
+        }
+        if tab[h] == 0 {
+            tab[h] = f + 1;
+        }
+        f += 1;
+    }
+    return tab;
+}
+
+// Index of `name` in the `names` that `tab` was built from,
+// or -1.
+pub fn name_table_find(tab: &Vec<i32>, names: &Vec<String>, name: &str) -> i32 {
+    let mask = tab.len() - 1;
+    let mut h = name_hash(name) & mask;
+    while tab[h] > 0 {
+        if names[tab[h] - 1] == name {
+            return tab[h] - 1;
+        }
+        h = (h + 1) & mask;
+    }
+    return -1;
+}

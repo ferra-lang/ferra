@@ -56,6 +56,7 @@
 // check the exact bytes for `mov $42, %rax; ret`, the
 // disp8/disp32 stack-slot boundary, and an add sequence
 // (the same three cases as `src/elf.rs`'s unit tests).
+mod common_names;
 
 // ---------- registers ----------
 
@@ -357,14 +358,41 @@ pub fn x86_sym_add(names: &mut Vec<String>, offs: &mut Vec<i32>, code: &Vec<i32>
     offs.push(code.len());
 }
 
-// (function, label) -> offset, or -1.
-pub fn x86_label_find(fns: &Vec<i32>, ids: &Vec<i32>, offs: &Vec<i32>, f: i32, label: i32) -> i32 {
+// Index of every (function, label) pair as an open-addressing
+// table (index + 1, 0 = empty), for `x86_patch_fixups`.
+pub fn x86_label_table(fns: &Vec<i32>, ids: &Vec<i32>) -> Vec<i32> {
+    let mut cap = 16;
+    while cap < fns.len() * 2 {
+        cap *= 2;
+    }
+    let mut tab: Vec<i32> = Vec::new();
+    tab.reserve(cap);
+    let mut k = 0;
+    while k < cap {
+        tab.push(0);
+        k += 1;
+    }
     let mut i = 0;
     while i < fns.len() {
-        if fns[i] == f && ids[i] == label {
-            return offs[i];
+        let mut h = (fns[i] * 7919 + ids[i]) & (cap - 1);
+        while tab[h] > 0 {
+            h = (h + 1) & (cap - 1);
         }
+        tab[h] = i + 1;
         i += 1;
+    }
+    return tab;
+}
+
+pub fn x86_label_table_find(tab: &Vec<i32>, fns: &Vec<i32>, ids: &Vec<i32>, f: i32, label: i32) -> i32 {
+    let mask = tab.len() - 1;
+    let mut h = (f * 7919 + label) & mask;
+    while tab[h] > 0 {
+        let at = tab[h] - 1;
+        if fns[at] == f && ids[at] == label {
+            return at;
+        }
+        h = (h + 1) & mask;
     }
     return -1;
 }
@@ -375,34 +403,9 @@ pub fn x86_label_add(fns: &mut Vec<i32>, ids: &mut Vec<i32>, offs: &mut Vec<i32>
     offs.push(code.len());
 }
 
-// Runtime-local label name -> offset, or -1.
-pub fn x86_local_find(names: &Vec<String>, offs: &Vec<i32>, name: &str) -> i32 {
-    let mut i = 0;
-    while i < names.len() {
-        if names[i] == name {
-            return offs[i];
-        }
-        i += 1;
-    }
-    return -1;
-}
-
 pub fn x86_local_add(names: &mut Vec<String>, offs: &mut Vec<i32>, code: &Vec<i32>, name: &str) {
     names.push(format!("{}", name));
     offs.push(code.len());
-}
-
-// `.rodata` symbol name -> offset, or -1 (owned by the
-// codegen driver, which builds `.rodata`).
-pub fn x86_data_find(names: &Vec<String>, offs: &Vec<i32>, name: &str) -> i32 {
-    let mut i = 0;
-    while i < names.len() {
-        if names[i] == name {
-            return offs[i];
-        }
-        i += 1;
-    }
-    return -1;
 }
 
 // ---------- fixups ----------
@@ -1041,37 +1044,42 @@ pub fn x86_cvtsi2sd_slot_to_xmm(code: &mut Vec<i32>, xmm: i32, t: i32) {
 // any further use). A return of 0 means every fixup
 // resolved; the patcher never leaves a placeholder behind.
 pub fn x86_patch_fixups(code: &mut Vec<i32>, fx_pos: &Vec<i32>, fx_kind: &Vec<i32>, fx_name: &Vec<String>, fx_fn: &Vec<i32>, fx_label: &Vec<i32>, sym_names: &Vec<String>, sym_off: &Vec<i32>, lab_fn: &Vec<i32>, lab_id: &Vec<i32>, lab_off: &Vec<i32>, loc_names: &Vec<String>, loc_off: &Vec<i32>, data_names: &Vec<String>, data_off: &Vec<i32>, text_vaddr: i32, data_vaddr: i32) -> i32 {
+    let sym_tab = name_table(sym_names);
+    let data_tab = name_table(data_names);
+    let loc_tab = name_table(loc_names);
+    let label_tab = x86_label_table(lab_fn, lab_id);
     let mut i = 0;
     while i < fx_pos.len() {
         let pos = fx_pos[i];
         let kind = fx_kind[i];
         let mut target = -1;
         if kind == X86_FX_CODE {
-            let nm = format!("{}", fx_name[i]);
-            let off = x86_sym_find(sym_names, sym_off, &nm);
-            if off < 0 {
+            let at = name_table_find(&sym_tab, sym_names, &fx_name[i]);
+            if at < 0 {
                 return i + 1;
             }
+            let off = sym_off[at];
             target = text_vaddr + off;
         } else if kind == X86_FX_DATA {
-            let nm = format!("{}", fx_name[i]);
-            let off = x86_data_find(data_names, data_off, &nm);
-            if off < 0 {
+            let at = name_table_find(&data_tab, data_names, &fx_name[i]);
+            if at < 0 {
                 return i + 1;
             }
+            let off = data_off[at];
             target = data_vaddr + off;
         } else if kind == X86_FX_LABEL {
-            let off = x86_label_find(lab_fn, lab_id, lab_off, fx_fn[i], fx_label[i]);
-            if off < 0 {
+            let at = x86_label_table_find(&label_tab, lab_fn, lab_id, fx_fn[i], fx_label[i]);
+            if at < 0 {
                 return i + 1;
             }
+            let off = lab_off[at];
             target = text_vaddr + off;
         } else {
-            let nm = format!("{}", fx_name[i]);
-            let off = x86_local_find(loc_names, loc_off, &nm);
-            if off < 0 {
+            let at = name_table_find(&loc_tab, loc_names, &fx_name[i]);
+            if at < 0 {
                 return i + 1;
             }
+            let off = loc_off[at];
             target = text_vaddr + off;
         }
         // rel32 is relative to the address just past the field.
