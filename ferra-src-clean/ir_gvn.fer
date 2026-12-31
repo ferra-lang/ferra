@@ -1,0 +1,1225 @@
+// Global value numbering, jump threading and loop hoisting of
+// loads (docs/design/REGALLOC-V2.md, section "Optimiser").
+// Mirrors src/gvn.rs; see there for why each rule is sound.
+//
+// Each temp has a *current value number* while the pass walks
+// the dominator tree. Memory is two version counters that take
+// part in the keys of loads: `elem` (Vec elements, bumped by
+// every write) and `heap` (everything else).
+
+mod ir_ir;
+mod ir_flow;
+mod ir_rows;
+
+// Past this many blocks a join forgets everything.
+pub const GVN_MAX_BLOCKS: i32 = 6000;
+
+// Key tags: tag * 100 + operator.
+pub const GVN_K_CONST: i32 = 0;
+pub const GVN_K_FLOAT: i32 = 100;
+pub const GVN_K_BIN: i32 = 200;
+pub const GVN_K_UN: i32 = 300;
+pub const GVN_K_CONV: i32 = 400;
+pub const GVN_K_ADDROF: i32 = 500;
+pub const GVN_K_LOAD: i32 = 600;
+pub const GVN_K_READ: i32 = 700;
+pub const GVN_K_INDEX: i32 = 800;
+
+// Undo records: [what, x, y, z].
+pub const GVN_U_VN: i32 = 0;
+pub const GVN_U_MEM: i32 = 1;
+pub const GVN_U_FACT: i32 = 2;
+
+pub struct Gvn {
+    cur_v: Vec<i32>,
+    cur_at: Vec<i32>,
+    unstable: Vec<i32>,
+    // Per value number: constant, address of Vec elements,
+    // reference parameter or stack address, fact of a branch.
+    v_has: Vec<i32>,
+    v_konst: Vec<i32>,
+    v_elem: Vec<i32>,
+    v_rooted: Vec<i32>,
+    f_has: Vec<i32>,
+    f_val: Vec<i32>,
+    // Temps that held a value, oldest first.
+    h_head: Vec<i32>,
+    h_tail: Vec<i32>,
+    h_count: Vec<i32>,
+    h_temp: Vec<i32>,
+    h_next: Vec<i32>,
+    // Temps written once, by a constant; newest first.
+    const_temp: Vec<i32>,
+    c_head: Vec<i32>,
+    c_temp: Vec<i32>,
+    c_next: Vec<i32>,
+    // Expressions, 5 words each: key (4) and value number.
+    ex: Vec<i32>,
+    tab: Vec<i32>,
+    mask: i32,
+    elem: i32,
+    heap: i32,
+    version: i32,
+    undo: Vec<i32>,
+    // Scratch.
+    key: Vec<i32>,
+    buf: Vec<i32>,
+    from: Vec<i32>,
+    to: Vec<i32>,
+}
+
+pub fn gvn_fresh(g: &mut Gvn) -> i32 {
+    g.v_has.push(0);
+    g.v_konst.push(0);
+    g.v_elem.push(0);
+    g.v_rooted.push(0);
+    g.f_has.push(0);
+    g.f_val.push(0);
+    g.h_head.push(-1);
+    g.h_tail.push(-1);
+    g.h_count.push(0);
+    g.c_head.push(-1);
+    return g.v_has.len() - 1;
+}
+
+pub fn gvn_note(g: &mut Gvn, what: i32, x: i32, y: i32, z: i32) {
+    g.undo.push(what);
+    g.undo.push(x);
+    g.undo.push(y);
+    g.undo.push(z);
+}
+
+pub fn gvn_set(g: &mut Gvn, t: i32, v: i32) {
+    let old_v = g.cur_v[t];
+    let old_at = g.cur_at[t];
+    gvn_note(&mut *g, GVN_U_VN, t, old_v, old_at);
+    g.cur_v[t] = v;
+    g.cur_at[t] = g.heap;
+    if v == 0 || g.unstable[t] == 1 {
+        return;
+    }
+    if g.const_temp[t] == 1 {
+        g.c_temp.push(t);
+        g.c_next.push(g.c_head[v]);
+        g.c_head[v] = g.c_temp.len() - 1;
+    }
+    if g.h_count[v] >= 24 {
+        return;
+    }
+    let mut at = g.h_head[v];
+    while at >= 0 {
+        if g.h_temp[at] == t {
+            return;
+        }
+        at = g.h_next[at];
+    }
+    g.h_temp.push(t);
+    g.h_next.push(-1);
+    let new = g.h_temp.len() - 1;
+    let tail = g.h_tail[v];
+    if tail >= 0 {
+        g.h_next[tail] = new;
+    } else {
+        g.h_head[v] = new;
+    }
+    g.h_tail[v] = new;
+    g.h_count[v] = g.h_count[v] + 1;
+}
+
+// Value number `t` holds now.
+pub fn gvn_get(g: &mut Gvn, t: i32) -> i32 {
+    let v = g.cur_v[t];
+    if v != 0 && (g.unstable[t] == 0 || g.cur_at[t] == g.heap) {
+        return v;
+    }
+    let new = gvn_fresh(&mut *g);
+    gvn_set(&mut *g, t, new);
+    return new;
+}
+
+pub fn gvn_holds(g: &Gvn, t: i32, v: i32) -> bool {
+    return g.cur_v[t] == v && g.unstable[t] == 0;
+}
+
+// The oldest temp that still holds `v`, or -1.
+pub fn gvn_holder(g: &Gvn, v: i32) -> i32 {
+    let mut at = g.h_head[v];
+    while at >= 0 {
+        let t = g.h_temp[at];
+        if g.cur_v[t] == v {
+            return t;
+        }
+        at = g.h_next[at];
+    }
+    return -1;
+}
+
+pub fn gvn_known(g: &Gvn, v: i32) -> bool {
+    return g.v_has[v] == 1 || g.f_has[v] == 1;
+}
+
+pub fn gvn_konst(g: &Gvn, v: i32) -> i32 {
+    if g.v_has[v] == 1 {
+        return g.v_konst[v];
+    }
+    return g.f_val[v];
+}
+
+pub fn gvn_write(g: &mut Gvn, elem_only: bool) {
+    let e = g.elem;
+    let h = g.heap;
+    gvn_note(&mut *g, GVN_U_MEM, e, h, 0);
+    g.version = g.version + 1;
+    g.elem = g.version;
+    if !elem_only {
+        g.heap = g.version;
+    }
+}
+
+pub fn gvn_learn(g: &mut Gvn, v: i32, val: i32) {
+    let has = g.f_has[v];
+    let old = g.f_val[v];
+    gvn_note(&mut *g, GVN_U_FACT, v, has, old);
+    g.f_has[v] = 1;
+    g.f_val[v] = val;
+}
+
+pub fn gvn_rollback(g: &mut Gvn, mark: i32) {
+    let mut at = g.undo.len();
+    while at > mark {
+        at -= 4;
+        let what = g.undo[at];
+        let x = g.undo[at + 1];
+        let y = g.undo[at + 2];
+        let z = g.undo[at + 3];
+        if what == GVN_U_VN {
+            g.cur_v[x] = y;
+            g.cur_at[x] = z;
+        } else if what == GVN_U_MEM {
+            g.elem = x;
+            g.heap = y;
+        } else {
+            g.f_has[x] = y;
+            g.f_val[x] = z;
+        }
+    }
+    g.undo.truncate(mark);
+}
+
+// The memory version a load through address `v` depends on.
+pub fn gvn_load_version(g: &Gvn, v: i32) -> i32 {
+    if g.v_rooted[v] == 1 && g.v_elem[v] == 0 {
+        return g.heap;
+    }
+    return g.elem;
+}
+
+// ---------- expression table ----------
+
+pub fn gvn_key(g: &mut Gvn, tag: i32, a: i32, b: i32, c: i32) {
+    g.key.clear();
+    g.key.push(tag);
+    g.key.push(a);
+    g.key.push(b);
+    g.key.push(c);
+}
+
+pub fn gvn_hash(tag: i32, a: i32, b: i32, c: i32) -> i32 {
+    let mut h = (tag * 1000003 + a) & 1073741823;
+    h = ((h ^ (h >> 13)) * 1000003 + b) & 1073741823;
+    h = ((h ^ (h >> 13)) * 1000003 + c) & 1073741823;
+    return h ^ (h >> 15);
+}
+
+// Slot of g.key in `tab`: where it is, or where it would go.
+pub fn gvn_slot(g: &Gvn) -> i32 {
+    let tag = g.key[0];
+    let a = g.key[1];
+    let b = g.key[2];
+    let c = g.key[3];
+    let mut s = gvn_hash(tag, a, b, c) & g.mask;
+    loop {
+        let e = g.tab[s];
+        if e < 0 {
+            return s;
+        }
+        if g.ex[e] == tag && g.ex[e + 1] == a && g.ex[e + 2] == b && g.ex[e + 3] == c {
+            return s;
+        }
+        s = (s + 1) & g.mask;
+    }
+    return 0;
+}
+
+// Value number of the expression g.key, or 0.
+pub fn gvn_find(g: &Gvn) -> i32 {
+    let e = g.tab[gvn_slot(g)];
+    if e < 0 {
+        return 0;
+    }
+    return g.ex[e + 4];
+}
+
+pub fn gvn_insert(g: &mut Gvn, v: i32) {
+    let s = gvn_slot(&*g);
+    let e = g.tab[s];
+    if e >= 0 {
+        g.ex[e + 4] = v;
+        return;
+    }
+    g.tab[s] = g.ex.len();
+    let mut k = 0;
+    while k < 4 {
+        g.ex.push(g.key[k]);
+        k += 1;
+    }
+    g.ex.push(v);
+    let entries = g.ex.len() / 5;
+    if entries * 2 > g.mask {
+        let size = (g.mask + 1) * 4;
+        g.tab = opt_fill(size, -1);
+        g.mask = size - 1;
+        let mut at = 0;
+        while at < g.ex.len() {
+            let mut p = gvn_hash(g.ex[at], g.ex[at + 1], g.ex[at + 2], g.ex[at + 3]) & g.mask;
+            while g.tab[p] >= 0 {
+                p = (p + 1) & g.mask;
+            }
+            g.tab[p] = at;
+            at += 5;
+        }
+    }
+}
+
+pub fn gvn_bin_key(g: &mut Gvn, op: i32, a: i32, b: i32) {
+    let either = op == IR_BIN_ADD || op == IR_BIN_MUL || op == IR_BIN_BITAND || op == IR_BIN_BITOR || op == IR_BIN_BITXOR || op == IR_BIN_EQ || op == IR_BIN_NE;
+    if either && b < a {
+        gvn_key(&mut *g, GVN_K_BIN + op, b, a, 0);
+    } else {
+        gvn_key(&mut *g, GVN_K_BIN + op, a, b, 0);
+    }
+}
+
+// Sets g.key to the expression row `i` computes; false when
+// it is not one.
+pub fn gvn_key_of(g: &mut Gvn, rows: &Vec<i32>, i: i32) -> bool {
+    let k = ir_ins_kind(rows, i);
+    let a = ir_ins_a(rows, i);
+    if k == IR_CONST {
+        gvn_key(&mut *g, GVN_K_CONST, a, 0, 0);
+    } else if k == IR_FLOATCONST {
+        gvn_key(&mut *g, GVN_K_FLOAT, a, 0, 0);
+    } else if k == IR_BIN {
+        if a == IR_BIN_STREQ || a == IR_BIN_STRNE || a == IR_BIN_STRCMP {
+            return false;
+        }
+        let x = gvn_get(&mut *g, ir_ins_b(rows, i));
+        let y = gvn_get(&mut *g, ir_ins_c(rows, i));
+        gvn_bin_key(&mut *g, a, x, y);
+    } else if k == IR_UN {
+        let x = gvn_get(&mut *g, ir_ins_b(rows, i));
+        gvn_key(&mut *g, GVN_K_UN + a, x, 0, 0);
+    } else if k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || k == IR_VECDATA {
+        let x = gvn_get(&mut *g, a);
+        gvn_key(&mut *g, GVN_K_CONV + k, x, 0, 0);
+    } else if k == IR_ADDROF {
+        gvn_key(&mut *g, GVN_K_ADDROF, a, 0, 0);
+    } else if k == IR_LOAD || k == IR_LOADOFF {
+        let x = gvn_get(&mut *g, a);
+        let mut off = 0;
+        if k == IR_LOADOFF {
+            off = ir_ins_b(rows, i);
+        }
+        let ver = gvn_load_version(&*g, x);
+        gvn_key(&mut *g, GVN_K_LOAD, x, off, ver);
+    } else if k == IR_VECLEN {
+        let x = gvn_get(&mut *g, a);
+        let ver = g.heap;
+        gvn_key(&mut *g, GVN_K_READ + k, x, ver, 0);
+    } else if k == IR_STRLEN || k == IR_SLICELEN || k == IR_SLICEDATA || k == IR_ENUMTAG || k == IR_ENUMPAYLOAD {
+        let x = gvn_get(&mut *g, a);
+        let ver = g.elem;
+        gvn_key(&mut *g, GVN_K_READ + k, x, ver, 0);
+    } else if k == IR_VECINDEXADDR || k == IR_SLICEINDEXADDR {
+        let x = gvn_get(&mut *g, a);
+        let y = gvn_get(&mut *g, ir_ins_b(rows, i));
+        let mut ver = g.elem;
+        if k == IR_VECINDEXADDR {
+            ver = g.heap;
+        }
+        gvn_key(&mut *g, GVN_K_INDEX + k, x, y, ver);
+    } else if k == IR_INDEXADDR {
+        let y = gvn_get(&mut *g, ir_ins_b(rows, i));
+        gvn_key(&mut *g, GVN_K_INDEX + k, a, y, ir_ins_c(rows, i));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+pub fn gvn_negated(op: i32) -> i32 {
+    if op == IR_BIN_EQ {
+        return IR_BIN_NE;
+    }
+    if op == IR_BIN_NE {
+        return IR_BIN_EQ;
+    }
+    if op == IR_BIN_LT {
+        return IR_BIN_GE;
+    }
+    if op == IR_BIN_GE {
+        return IR_BIN_LT;
+    }
+    if op == IR_BIN_LE {
+        return IR_BIN_GT;
+    }
+    if op == IR_BIN_GT {
+        return IR_BIN_LE;
+    }
+    return -1;
+}
+
+// Constant a pure operation gives for operands known here:
+// (known, value).
+pub fn gvn_fold(g: &mut Gvn, rows: &Vec<i32>, i: i32) -> (bool, i32) {
+    let k = ir_ins_kind(rows, i);
+    let op = ir_ins_a(rows, i);
+    if k == IR_BIN {
+        let a = gvn_get(&mut *g, ir_ins_b(rows, i));
+        let b = gvn_get(&mut *g, ir_ins_c(rows, i));
+        if gvn_known(&*g, a) && gvn_known(&*g, b) {
+            let y = gvn_konst(&*g, b);
+            if !ir_opt_binop_foldable(op, y) || op == IR_BIN_STRCMP {
+                return (false, 0);
+            }
+            if (op == IR_BIN_SHL || op == IR_BIN_SHR) && (y < 0 || y > 63) {
+                return (false, 0);
+            }
+            let x = gvn_konst(&*g, a);
+            return (true, ir_opt_const_binop(op, x, y));
+        }
+        let not = gvn_negated(op);
+        if not < 0 {
+            return (false, 0);
+        }
+        gvn_bin_key(&mut *g, not, a, b);
+        let v = gvn_find(&*g);
+        if v == 0 || !gvn_known(&*g, v) {
+            return (false, 0);
+        }
+        return (true, 1 - gvn_konst(&*g, v));
+    }
+    if k == IR_UN && op != IR_UN_NEGFLOAT {
+        let s = gvn_get(&mut *g, ir_ins_b(rows, i));
+        if !gvn_known(&*g, s) {
+            return (false, 0);
+        }
+        let x = gvn_konst(&*g, s);
+        if op == IR_UN_NEG {
+            return (true, 0 - x);
+        }
+        if op == IR_UN_NOTINT {
+            return (true, -1 - x);
+        }
+        if x == 0 {
+            return (true, 1);
+        }
+        return (true, 0);
+    }
+    return (false, 0);
+}
+
+pub fn gvn_const_vn(g: &mut Gvn, val: i32) -> i32 {
+    gvn_key(&mut *g, GVN_K_CONST, val, 0, 0);
+    let old = gvn_find(&*g);
+    if old != 0 {
+        return old;
+    }
+    let v = gvn_fresh(&mut *g);
+    g.v_has[v] = 1;
+    g.v_konst[v] = val;
+    gvn_insert(&mut *g, v);
+    return v;
+}
+
+pub fn gvn_define(g: &mut Gvn, t: i32, v: i32) {
+    if g.unstable[t] == 1 {
+        // A pointer to this slot now reads something else.
+        gvn_write(&mut *g, false);
+    }
+    gvn_set(&mut *g, t, v);
+}
+
+// Row `i` becomes `kind dest, a`.
+pub fn gvn_put(rows: &mut Vec<i32>, i: i32, kind: i32, dest: i32, a: i32) {
+    ir_ins_set(&mut *rows, i, 0, kind);
+    ir_ins_set(&mut *rows, i, 1, dest);
+    ir_ins_set(&mut *rows, i, 2, a);
+    ir_ins_set(&mut *rows, i, 3, -1);
+    ir_ins_set(&mut *rows, i, 4, -1);
+    ir_ins_set(&mut *rows, i, 5, -1);
+    ir_ins_set(&mut *rows, i, 6, -1);
+    ir_ins_set(&mut *rows, i, 7, 0);
+}
+
+// Rewrites row `i` and records what it does. False: remove it.
+pub fn gvn_step(g: &mut Gvn, rows: &mut Vec<i32>, ich: &mut Vec<i32>, i: i32) -> bool {
+    let kind = ir_ins_kind(&*rows, i);
+    if kind == IR_LABEL || kind == IR_JUMP {
+        return true;
+    }
+    // Operands: read the oldest temp that still holds the value.
+    g.buf.clear();
+    g.from.clear();
+    g.to.clear();
+    opt_uses(&*rows, &*ich, i, &mut g.buf);
+    let mut n = g.buf.len();
+    let mut q = 0;
+    while q < n {
+        let t = g.buf[q];
+        q += 1;
+        let v = gvn_get(&mut *g, t);
+        let mut h = -1;
+        if g.v_has[v] == 1 {
+            if g.const_temp[t] == 0 {
+                let mut at = g.c_head[v];
+                let mut looked = 0;
+                while at >= 0 && looked < 8 && h < 0 {
+                    if gvn_holds(&*g, g.c_temp[at], v) {
+                        h = g.c_temp[at];
+                    }
+                    at = g.c_next[at];
+                    looked += 1;
+                }
+            }
+        } else {
+            h = gvn_holder(&*g, v);
+        }
+        if h >= 0 && h != t {
+            g.from.push(t);
+            g.to.push(h);
+        }
+    }
+    if g.from.len() > 0 {
+        opt_map_uses(&mut *rows, &mut *ich, i, &g.from, &g.to);
+    }
+    // Branches on a value known here.
+    if kind == IR_JUMPIF || kind == IR_JUMPIFNOT {
+        let c = gvn_get(&mut *g, ir_ins_b(&*rows, i));
+        if gvn_known(&*g, c) {
+            if (gvn_konst(&*g, c) != 0) != (kind == IR_JUMPIF) {
+                return false;
+            }
+            let label = ir_ins_a(&*rows, i);
+            gvn_put(&mut *rows, i, IR_JUMP, -1, label);
+        }
+        return true;
+    }
+    if kind == IR_COPY {
+        let v = gvn_get(&mut *g, ir_ins_a(&*rows, i));
+        let dest = ir_ins_dest(&*rows, i);
+        if gvn_holds(&*g, dest, v) {
+            return false;
+        }
+        gvn_define(&mut *g, dest, v);
+        return true;
+    }
+    if kind == IR_BIN || kind == IR_UN {
+        let folded = gvn_fold(&mut *g, &*rows, i);
+        if folded.0 {
+            let dest = ir_ins_dest(&*rows, i);
+            gvn_put(&mut *rows, i, IR_CONST, dest, folded.1);
+        }
+    }
+    if gvn_key_of(&mut *g, &*rows, i) {
+        let dest = ir_ins_dest(&*rows, i);
+        let now = ir_ins_kind(&*rows, i);
+        let v = gvn_find(&*g);
+        if v != 0 {
+            if now != IR_FLOATCONST && gvn_known(&*g, v) {
+                let val = gvn_konst(&*g, v);
+                gvn_put(&mut *rows, i, IR_CONST, dest, val);
+                let cv = gvn_const_vn(&mut *g, val);
+                gvn_define(&mut *g, dest, cv);
+                return true;
+            }
+            let h = gvn_holder(&*g, v);
+            if h == dest {
+                return false;
+            }
+            if h >= 0 && now != IR_FLOATCONST {
+                gvn_put(&mut *rows, i, IR_COPY, dest, h);
+            }
+            gvn_define(&mut *g, dest, v);
+            return true;
+        }
+        let new = gvn_fresh(&mut *g);
+        gvn_insert(&mut *g, new);
+        if now == IR_CONST {
+            g.v_has[new] = 1;
+            g.v_konst[new] = ir_ins_a(&*rows, i);
+        } else if now == IR_VECDATA || now == IR_VECINDEXADDR {
+            g.v_elem[new] = 1;
+        } else if now == IR_ADDROF {
+            g.v_rooted[new] = 1;
+        } else if now == IR_BIN && (ir_ins_a(&*rows, i) == IR_BIN_ADD || ir_ins_a(&*rows, i) == IR_BIN_SUB) {
+            let x = gvn_get(&mut *g, ir_ins_b(&*rows, i));
+            let y = gvn_get(&mut *g, ir_ins_c(&*rows, i));
+            if g.v_elem[x] == 1 || g.v_elem[y] == 1 {
+                g.v_elem[new] = 1;
+            }
+        }
+        gvn_define(&mut *g, dest, new);
+        return true;
+    }
+    // Writes.
+    if kind == IR_STORE || kind == IR_STOREOFF {
+        let mut off = 0;
+        let mut src = ir_ins_b(&*rows, i);
+        if kind == IR_STOREOFF {
+            off = src;
+            src = ir_ins_c(&*rows, i);
+        }
+        let a = gvn_get(&mut *g, ir_ins_a(&*rows, i));
+        let v = gvn_get(&mut *g, src);
+        let only = g.v_elem[a] == 1;
+        gvn_write(&mut *g, only);
+        let ver = gvn_load_version(&*g, a);
+        gvn_key(&mut *g, GVN_K_LOAD, a, off, ver);
+        gvn_insert(&mut *g, v);
+        return true;
+    }
+    if kind == IR_SIMD && ir_ins_a(&*rows, i) == IR_SIMD_OP_STORE {
+        let a = gvn_get(&mut *g, ir_ins_d(&*rows, i));
+        let only = g.v_elem[a] == 1;
+        gvn_write(&mut *g, only);
+        return true;
+    }
+    if opt_is_barrier(&*rows, i) {
+        gvn_write(&mut *g, false);
+    }
+    g.buf.clear();
+    opt_defs(&*rows, i, &mut g.buf);
+    n = g.buf.len();
+    q = 0;
+    while q < n {
+        let t = g.buf[q];
+        let v = gvn_fresh(&mut *g);
+        gvn_define(&mut *g, t, v);
+        q += 1;
+    }
+    return true;
+}
+
+// Temps whose slot can be read or written through a pointer.
+pub fn gvn_unstable(rows: &Vec<i32>, ich: &Vec<i32>, f: i32, runs: &Vec<i32>, n: i32) -> Vec<i32> {
+    let mut u: Vec<i32> = opt_zeros(n);
+    let mut buf: Vec<i32> = Vec::new();
+    if runs.len() > 0 {
+        let mut r = runs[f];
+        while r < runs[f + 1] {
+            opt_mark_run(&mut u, runs[r], runs[r + 1]);
+            r += 2;
+        }
+    }
+    let count = opt_row_count(rows);
+    let mut i = 0;
+    while i < count {
+        let k = ir_ins_kind(rows, i);
+        if k == IR_ADDROF || k == IR_SLICEOFARRAY {
+            opt_mark_run(&mut u, ir_ins_a(rows, i), 1);
+        } else if k == IR_INDEXADDR {
+            opt_mark_run(&mut u, ir_ins_a(rows, i), ir_ins_c(rows, i));
+        } else if k == IR_SIMD || k == IR_ASM {
+            buf.clear();
+            if k == IR_SIMD {
+                opt_defs(rows, i, &mut buf);
+            } else {
+                opt_uses(rows, ich, i, &mut buf);
+            }
+            let mut b = 0;
+            while b < buf.len() {
+                opt_mark_run(&mut u, buf[b], 1);
+                b += 1;
+            }
+        }
+        i += 1;
+    }
+    return u;
+}
+
+pub fn opt_mark_run(u: &mut Vec<i32>, base: i32, len: i32) {
+    let mut t = base;
+    while t < base + len && t < u.len() {
+        if t >= 0 {
+            u[t] = 1;
+        }
+        t += 1;
+    }
+}
+
+// Row and target of the test the block of `label` starts
+// with: (row or -1, label it jumps to).
+pub fn gvn_test_at(rows: &Vec<i32>, labels: &Vec<i32>, label: i32) -> i32 {
+    let mut p = opt_label_find(labels, label);
+    if p < 0 {
+        return -1;
+    }
+    let count = opt_row_count(rows);
+    while p < count && ir_ins_kind(rows, p) == IR_LABEL {
+        p += 1;
+    }
+    if p < count && (ir_ins_kind(rows, p) == IR_JUMPIF || ir_ins_kind(rows, p) == IR_JUMPIFNOT) {
+        return p;
+    }
+    return -1;
+}
+
+// Where an edge to `label` really leads: the label, or -1
+// when its block does not start with a test known here.
+pub fn gvn_through(g: &mut Gvn, rows: &Vec<i32>, labels: &Vec<i32>, label: i32, label_before: &mut Vec<i32>, holder: &mut Vec<i32>) -> i32 {
+    let p = gvn_test_at(rows, labels, label);
+    if p < 0 {
+        return -1;
+    }
+    let v = gvn_get(&mut *g, ir_ins_b(rows, p));
+    if !gvn_known(&*g, v) {
+        return -1;
+    }
+    if (gvn_konst(&*g, v) != 0) == (ir_ins_kind(rows, p) == IR_JUMPIF) {
+        return ir_ins_a(rows, p);
+    }
+    if p + 1 < opt_row_count(rows) && ir_ins_kind(rows, p + 1) == IR_LABEL {
+        return ir_ins_a(rows, p + 1);
+    }
+    if label_before[p + 1] < 0 {
+        label_before[p + 1] = holder[0];
+        holder[0] = holder[0] + 1;
+    }
+    return label_before[p + 1];
+}
+
+// `params`: [temp, rooted] pairs, see opt_webs_split.
+pub fn opt_gvn_run(rows_in: &Vec<i32>, ich: &mut Vec<i32>, params: &Vec<i32>, f: i32, runs: &Vec<i32>, ntemps: i32, label_holder: &mut Vec<i32>) -> Vec<i32> {
+    let count = opt_row_count(rows_in);
+    if count == 0 {
+        return opt_zeros(0);
+    }
+    let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let fl = flow_of(rows_in);
+    let idom = flow_dominators(&fl);
+    let nb = fl.n;
+    let n = ntemps + 1;
+    let unstable = gvn_unstable(rows_in, &*ich, f, runs, n);
+    let mut ndefs: Vec<i32> = opt_zeros(n);
+    let mut by_const: Vec<i32> = opt_zeros(n);
+    let mut elem_addr: Vec<i32> = opt_zeros(n);
+    let mut p = 0;
+    while p < params.len() {
+        ndefs[params[p]] += 1;
+        p += 2;
+    }
+    // Temps defined and memory written by each block.
+    let mut eff_start: Vec<i32> = Vec::new();
+    let mut eff_defs: Vec<i32> = Vec::new();
+    eff_start.reserve(nb + 1);
+    let mut b = 0;
+    let mut i = 0;
+    while b < nb {
+        eff_start.push(eff_defs.len());
+        while i < fl.end[b] {
+            opt_defs(rows_in, i, &mut eff_defs);
+            let k = ir_ins_kind(rows_in, i);
+            if k == IR_CONST {
+                by_const[ir_ins_dest(rows_in, i)] = 1;
+            } else if k == IR_VECINDEXADDR || k == IR_VECDATA {
+                elem_addr[ir_ins_dest(rows_in, i)] = 1;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    eff_start.push(eff_defs.len());
+    let mut e = 0;
+    while e < eff_defs.len() {
+        ndefs[eff_defs[e]] += 1;
+        e += 1;
+    }
+    let mut t = 0;
+    while t < n {
+        if ndefs[t] != 1 || unstable[t] == 1 {
+            by_const[t] = 0;
+            elem_addr[t] = 0;
+        }
+        t += 1;
+    }
+    let mut eff_elem: Vec<i32> = opt_zeros(nb);
+    let mut eff_heap: Vec<i32> = opt_zeros(nb);
+    b = 0;
+    while b < nb {
+        e = eff_start[b];
+        while e < eff_start[b + 1] {
+            if unstable[eff_defs[e]] == 1 {
+                eff_heap[b] = 1;
+            }
+            e += 1;
+        }
+        i = fl.start[b];
+        while i < fl.end[b] {
+            let k = ir_ins_kind(rows_in, i);
+            let mut addr = -1;
+            if k == IR_STORE || k == IR_STOREOFF {
+                addr = ir_ins_a(rows_in, i);
+            } else if k == IR_SIMD && ir_ins_a(rows_in, i) == IR_SIMD_OP_STORE {
+                addr = ir_ins_d(rows_in, i);
+            }
+            if addr >= 0 && elem_addr[addr] == 1 {
+                eff_elem[b] = 1;
+            } else if opt_is_barrier(rows_in, i) {
+                eff_heap[b] = 1;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    // Children in the dominator tree, in program order.
+    let mut child: Vec<i32> = opt_fill(nb, -1);
+    let mut sibling: Vec<i32> = opt_fill(nb, -1);
+    b = nb - 1;
+    while b > 0 {
+        let d = idom[b];
+        if d >= 0 {
+            sibling[b] = child[d];
+            child[d] = b;
+        }
+        b -= 1;
+    }
+    let mut size = 64;
+    while size < count * 2 {
+        size = size * 2;
+    }
+    let mut gv = Gvn {
+        cur_v: opt_zeros(n),
+        cur_at: opt_zeros(n),
+        unstable: unstable,
+        v_has: Vec::new(),
+        v_konst: Vec::new(),
+        v_elem: Vec::new(),
+        v_rooted: Vec::new(),
+        f_has: Vec::new(),
+        f_val: Vec::new(),
+        h_head: Vec::new(),
+        h_tail: Vec::new(),
+        h_count: Vec::new(),
+        h_temp: Vec::new(),
+        h_next: Vec::new(),
+        const_temp: by_const,
+        c_head: Vec::new(),
+        c_temp: Vec::new(),
+        c_next: Vec::new(),
+        ex: Vec::new(),
+        tab: opt_fill(size, -1),
+        mask: size - 1,
+        elem: 1,
+        heap: 1,
+        version: 1,
+        undo: Vec::new(),
+        key: Vec::new(),
+        buf: Vec::new(),
+        from: Vec::new(),
+        to: Vec::new(),
+    };
+    let g = &mut gv;
+    gvn_fresh(&mut *g); // 0 = unknown
+    p = 0;
+    while p < params.len() {
+        let v = gvn_fresh(&mut *g);
+        g.v_rooted[v] = params[p + 1];
+        gvn_set(&mut *g, params[p], v);
+        p += 2;
+    }
+    let labels = opt_label_table(rows_in);
+    let mut dead: Vec<i32> = opt_zeros(count);
+    let mut label_before: Vec<i32> = opt_fill(count + 1, -1);
+    let mut jump_before: Vec<i32> = opt_fill(count + 1, -1);
+    let mut seen: Vec<i32> = opt_fill(nb, -1);
+    let mut todo: Vec<i32> = Vec::new();
+    // [block, undo mark]: mark -1 = enter the block.
+    let mut stack: Vec<i32> = Vec::new();
+    stack.push(0);
+    stack.push(-1);
+    while stack.len() > 0 {
+        let top = stack.len() - 2;
+        b = stack[top];
+        let mark = stack[top + 1];
+        if mark >= 0 {
+            gvn_rollback(&mut *g, mark);
+            stack.truncate(top);
+            continue;
+        }
+        stack[top + 1] = g.undo.len();
+        let npreds = fl.pstart[b + 1] - fl.pstart[b];
+        if b != 0 || npreds > 0 {
+            let d = idom[b];
+            if b != 0 && npreds == 1 {
+                // What the branch that leads here tells.
+                let at = fl.end[d] - 1;
+                let k = ir_ins_kind(rows_in, at);
+                if (k == IR_JUMPIF || k == IR_JUMPIFNOT) && fl.s1[d] >= 0 {
+                    let v = gvn_get(&mut *g, ir_ins_b(rows_in, at));
+                    if (d + 1 == b) == (k == IR_JUMPIFNOT) {
+                        gvn_learn(&mut *g, v, 1);
+                    } else {
+                        gvn_learn(&mut *g, v, 0);
+                    }
+                }
+            } else {
+                // Forget what the paths from the dominator change.
+                let mut elem = false;
+                let mut heap = false;
+                todo.clear();
+                if nb > GVN_MAX_BLOCKS {
+                    heap = true;
+                    t = 0;
+                    while t < n {
+                        if g.cur_v[t] != 0 {
+                            gvn_set(&mut *g, t, 0);
+                        }
+                        t += 1;
+                    }
+                } else {
+                    p = fl.pstart[b];
+                    while p < fl.pstart[b + 1] {
+                        todo.push(fl.preds[p]);
+                        p += 1;
+                    }
+                }
+                while todo.len() > 0 {
+                    let x = todo[todo.len() - 1];
+                    todo.truncate(todo.len() - 1);
+                    if (x == d && b != 0) || seen[x] == b || idom[x] < 0 {
+                        continue;
+                    }
+                    seen[x] = b;
+                    e = eff_start[x];
+                    while e < eff_start[x + 1] {
+                        if g.cur_v[eff_defs[e]] != 0 {
+                            gvn_set(&mut *g, eff_defs[e], 0);
+                        }
+                        e += 1;
+                    }
+                    if eff_elem[x] == 1 {
+                        elem = true;
+                    }
+                    if eff_heap[x] == 1 {
+                        heap = true;
+                    }
+                    p = fl.pstart[x];
+                    while p < fl.pstart[x + 1] {
+                        todo.push(fl.preds[p]);
+                        p += 1;
+                    }
+                }
+                if elem || heap {
+                    gvn_write(&mut *g, !heap);
+                }
+            }
+        }
+        i = fl.start[b];
+        while i < fl.end[b] {
+            if !gvn_step(&mut *g, &mut rows, &mut *ich, i) {
+                dead[i] = 1;
+            }
+            i += 1;
+        }
+        // Edges into a block that only tests a value known here
+        // go straight to where the test leads.
+        let last = fl.end[b] - 1;
+        let lk = ir_ins_kind(&rows, last);
+        if dead[last] == 1 || !flow_is_jump_end(lk) {
+            if last + 1 < count && ir_ins_kind(rows_in, last + 1) == IR_LABEL {
+                let to = gvn_through(&mut *g, rows_in, &labels, ir_ins_a(rows_in, last + 1), &mut label_before, &mut *label_holder);
+                if to >= 0 {
+                    jump_before[last + 1] = to;
+                }
+            }
+        } else if lk != IR_RETURN && lk != IR_EXIT {
+            let to = gvn_through(&mut *g, rows_in, &labels, ir_ins_a(&rows, last), &mut label_before, &mut *label_holder);
+            if to >= 0 {
+                ir_ins_set(&mut rows, last, 2, to);
+            }
+        }
+        let mut c = child[b];
+        while c >= 0 {
+            stack.push(c);
+            stack.push(-1);
+            c = sibling[c];
+        }
+    }
+    let mut out: Vec<i32> = Vec::new();
+    out.reserve(rows.len() + 64);
+    i = 0;
+    while i <= count {
+        if i < count && jump_before[i] >= 0 {
+            ir_ins_push(&mut out, IR_JUMP, -1, jump_before[i], -1, -1, -1, -1, 0);
+        }
+        if label_before[i] >= 0 {
+            ir_ins_push(&mut out, IR_LABEL, -1, label_before[i], -1, -1, -1, -1, 0);
+        }
+        if i < count && dead[i] == 0 {
+            opt_push_row(&mut out, &rows, i);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------- hoisting ----------
+
+// Rows of [head, back] that every iteration of the loop runs.
+pub fn gvn_every_iteration(rows: &Vec<i32>, head: i32, back: i32) -> Vec<i32> {
+    let fl = flow_of(rows);
+    let idom = flow_dominators(&fl);
+    let mut on: Vec<i32> = opt_fill(fl.n, 1);
+    let mut h = 0;
+    while fl.end[h] <= head {
+        h += 1;
+    }
+    let mut b = 0;
+    while b < fl.n {
+        let latch = fl.end[b] - 1;
+        if latch >= head && latch <= back && idom[b] >= 0 && (fl.s0[b] == h || fl.s1[b] == h) {
+            let mut doms: Vec<i32> = opt_zeros(fl.n);
+            let mut x = b;
+            while x != h && x != 0 {
+                doms[x] = 1;
+                x = idom[x];
+            }
+            doms[h] = 1;
+            let mut k = 0;
+            while k < fl.n {
+                on[k] = on[k] & doms[k];
+                k += 1;
+            }
+        }
+        b += 1;
+    }
+    let mut run: Vec<i32> = Vec::new();
+    run.reserve(opt_row_count(rows));
+    b = 0;
+    while b < fl.n {
+        let mut i = fl.start[b];
+        while i < fl.end[b] {
+            run.push(on[b]);
+            i += 1;
+        }
+        b += 1;
+    }
+    return run;
+}
+
+pub fn gvn_jump_rows(rows: &Vec<i32>) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let count = opt_row_count(rows);
+    let mut i = 0;
+    while i < count {
+        let k = ir_ins_kind(rows, i);
+        if k == IR_JUMP || k == IR_JUMPIF || k == IR_JUMPIFNOT {
+            out.push(i);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Moves loads through references that nothing in the loop can
+// change, and arithmetic on loop-invariant values that every
+// iteration runs, in front of the loop. (`opt_licm` handles
+// only the straight-line start of a loop body.)
+pub fn opt_gvn_hoist(rows_in: &Vec<i32>, ich: &Vec<i32>, params: &Vec<i32>, f: i32, runs: &Vec<i32>, ntemps: i32) -> Vec<i32> {
+    let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
+    let count = opt_row_count(rows_in);
+    let mut labels = opt_label_table(&rows);
+    let mut jumps = gvn_jump_rows(&rows);
+    // back_of[h]: last jump back to the label at row h.
+    let mut back_of: Vec<i32> = opt_fill(count + 1, -1);
+    let mut any = false;
+    let mut j = 0;
+    while j < jumps.len() {
+        let h = opt_label_find(&labels, ir_ins_a(&rows, jumps[j]));
+        if h > 0 && h < jumps[j] {
+            back_of[h] = jumps[j];
+            any = true;
+        }
+        j += 1;
+    }
+    if !any {
+        return ir_opt_copy_i32(rows_in);
+    }
+    let n = ntemps + 1;
+    let unstable = gvn_unstable(&rows, ich, f, runs, n);
+    let mut ndefs: Vec<i32> = opt_zeros(n);
+    let mut elem_addr: Vec<i32> = opt_zeros(n);
+    let mut rooted: Vec<i32> = opt_zeros(n);
+    let mut buf: Vec<i32> = Vec::new();
+    let mut p = 0;
+    while p < params.len() {
+        ndefs[params[p]] += 1;
+        rooted[params[p]] = params[p + 1];
+        p += 2;
+    }
+    let mut i = 0;
+    while i < count {
+        buf.clear();
+        opt_defs(&rows, i, &mut buf);
+        let mut q = 0;
+        while q < buf.len() {
+            ndefs[buf[q]] += 1;
+            q += 1;
+        }
+        let k = ir_ins_kind(&rows, i);
+        if k == IR_VECINDEXADDR || k == IR_VECDATA {
+            elem_addr[ir_ins_dest(&rows, i)] = 1;
+        } else if k == IR_ADDROF {
+            rooted[ir_ins_dest(&rows, i)] = 1;
+        } else if k == IR_COPY {
+            rooted[ir_ins_dest(&rows, i)] = rooted[ir_ins_a(&rows, i)];
+        }
+        i += 1;
+    }
+    let mut t = 0;
+    while t < n {
+        if ndefs[t] != 1 {
+            rooted[t] = 0;
+        }
+        t += 1;
+    }
+    // Inner loops first. `written[t]`: head of the loop that was
+    // last seen to write t.
+    let mut written: Vec<i32> = opt_fill(n, -1);
+    let mut head = count;
+    while head > 1 {
+        head -= 1;
+        let back = back_of[head];
+        if back < 0 {
+            continue;
+        }
+        let before = ir_ins_kind(&rows, head - 1);
+        if before == IR_JUMP || before == IR_RETURN || before == IR_EXIT {
+            continue;
+        }
+        let mut entered = false;
+        j = 0;
+        while j < jumps.len() && !entered {
+            if jumps[j] < head || jumps[j] > back {
+                let to = opt_label_find(&labels, ir_ins_a(&rows, jumps[j]));
+                if to >= head && to <= back {
+                    entered = true;
+                }
+            }
+            j += 1;
+        }
+        if entered {
+            continue;
+        }
+        let mut heap = false;
+        i = head;
+        while i <= back {
+            buf.clear();
+            opt_defs(&rows, i, &mut buf);
+            let mut q = 0;
+            while q < buf.len() {
+                written[buf[q]] = head;
+                if unstable[buf[q]] == 1 {
+                    heap = true;
+                }
+                q += 1;
+            }
+            if !heap && opt_is_barrier(&rows, i) {
+                let k = ir_ins_kind(&rows, i);
+                let mut addr = -1;
+                if k == IR_STORE || k == IR_STOREOFF {
+                    addr = ir_ins_a(&rows, i);
+                } else if k == IR_SIMD && ir_ins_a(&rows, i) == IR_SIMD_OP_STORE {
+                    addr = ir_ins_d(&rows, i);
+                }
+                if addr < 0 || elem_addr[addr] == 0 || ndefs[addr] != 1 {
+                    heap = true;
+                }
+            }
+            i += 1;
+        }
+        let mut every: Vec<i32> = Vec::new();
+        let mut take: Vec<i32> = Vec::new();
+        i = head;
+        while i <= back {
+            let k = ir_ins_kind(&rows, i);
+            let row = i;
+            i += 1;
+            let mut pure = k == IR_VECDATA;
+            if k == IR_BIN {
+                let op = ir_ins_a(&rows, row);
+                pure = op == IR_BIN_ADD || op == IR_BIN_SUB || op == IR_BIN_MUL || op == IR_BIN_SHL || op == IR_BIN_SHR || op == IR_BIN_BITAND || op == IR_BIN_BITOR || op == IR_BIN_BITXOR;
+            }
+            let load = (k == IR_LOAD || k == IR_LOADOFF) && !heap && rooted[ir_ins_a(&rows, row)] == 1;
+            if !load && !pure {
+                continue;
+            }
+            let dest = ir_ins_dest(&rows, row);
+            if ndefs[dest] != 1 || unstable[dest] == 1 {
+                continue;
+            }
+            buf.clear();
+            opt_uses(&rows, ich, row, &mut buf);
+            let mut fixed = true;
+            let mut q = 0;
+            while q < buf.len() {
+                if written[buf[q]] == head || (heap && unstable[buf[q]] == 1) {
+                    fixed = false;
+                }
+                q += 1;
+            }
+            if !fixed {
+                continue;
+            }
+            if pure {
+                if every.len() == 0 {
+                    every = gvn_every_iteration(&rows, head, back);
+                }
+                if every[row] == 0 {
+                    continue;
+                }
+            }
+            written[dest] = -1;
+            take.push(row);
+        }
+        if take.len() == 0 {
+            continue;
+        }
+        let mut out: Vec<i32> = Vec::new();
+        out.reserve(rows.len());
+        i = 0;
+        while i < head {
+            opt_push_row(&mut out, &rows, i);
+            i += 1;
+        }
+        let mut k = 0;
+        while k < take.len() {
+            opt_push_row(&mut out, &rows, take[k]);
+            k += 1;
+        }
+        k = 0;
+        while i < count {
+            if k < take.len() && take[k] == i {
+                k += 1;
+            } else {
+                opt_push_row(&mut out, &rows, i);
+            }
+            i += 1;
+        }
+        rows = out;
+        labels = opt_label_table(&rows);
+        jumps = gvn_jump_rows(&rows);
+    }
+    return rows;
+}

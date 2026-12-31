@@ -1,0 +1,353 @@
+// Control flow of one function, and operand renaming, shared by
+// ir_webs.fer, ir_gvn.fer and the register allocator. Mirrors
+// `blocks_of` / `dominators` in src/gvn.rs, `map_uses` /
+// `map_def` in src/opt.rs and `pinned_temps` in
+// src/regalloc.rs.
+
+mod ir_ir;
+mod ir_rows;
+
+// ---------- blocks ----------
+
+// Basic blocks in program order. Block `b` is rows
+// start[b]..end[b]; s0/s1 are its successors (-1 = none, s0
+// first); its predecessors are
+// preds[pstart[b]..pstart[b + 1]].
+pub struct Flow {
+    n: i32,
+    start: Vec<i32>,
+    end: Vec<i32>,
+    s0: Vec<i32>,
+    s1: Vec<i32>,
+    pstart: Vec<i32>,
+    preds: Vec<i32>,
+}
+
+pub fn flow_is_jump_end(kind: i32) -> bool {
+    return kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT || kind == IR_RETURN || kind == IR_EXIT;
+}
+
+// A block ends at a jump, return or exit, and before a label
+// that follows something else than a label.
+pub fn flow_of(rows: &Vec<i32>) -> Flow {
+    let count = opt_row_count(rows);
+    let mut start: Vec<i32> = Vec::new();
+    let mut end: Vec<i32> = Vec::new();
+    let mut block_of: Vec<i32> = Vec::new();
+    block_of.reserve(count);
+    let mut from = 0;
+    let mut i = 0;
+    while i < count {
+        block_of.push(start.len());
+        let kind = ir_ins_kind(rows, i);
+        let mut last = flow_is_jump_end(kind) || i + 1 == count;
+        if !last && kind != IR_LABEL && ir_ins_kind(rows, i + 1) == IR_LABEL {
+            last = true;
+        }
+        if last {
+            start.push(from);
+            end.push(i + 1);
+            from = i + 1;
+        }
+        i += 1;
+    }
+    let n = start.len();
+    let labels = opt_label_table(rows);
+    let mut s0: Vec<i32> = Vec::new();
+    let mut s1: Vec<i32> = Vec::new();
+    s0.reserve(n);
+    s1.reserve(n);
+    let mut pstart: Vec<i32> = opt_zeros(n + 2);
+    let mut b = 0;
+    while b < n {
+        let last = end[b] - 1;
+        let kind = ir_ins_kind(rows, last);
+        let mut x = -1;
+        let mut y = -1;
+        if kind == IR_JUMP || kind == IR_JUMPIF || kind == IR_JUMPIFNOT {
+            let at = opt_label_find(&labels, ir_ins_a(rows, last));
+            if at >= 0 {
+                x = block_of[at];
+            }
+        }
+        if kind != IR_JUMP && kind != IR_RETURN && kind != IR_EXIT && b + 1 < n && x != b + 1 {
+            if x < 0 {
+                x = b + 1;
+            } else {
+                y = b + 1;
+            }
+        }
+        s0.push(x);
+        s1.push(y);
+        if x >= 0 {
+            pstart[x + 2] += 1;
+        }
+        if y >= 0 {
+            pstart[y + 2] += 1;
+        }
+        b += 1;
+    }
+    let mut k = 2;
+    while k < n + 2 {
+        pstart[k] += pstart[k - 1];
+        k += 1;
+    }
+    // pstart[b + 1] is the fill position of block b, and ends as
+    // the start of block b + 1.
+    let mut preds: Vec<i32> = opt_zeros(pstart[n + 1]);
+    b = 0;
+    while b < n {
+        if s0[b] >= 0 {
+            let at = pstart[s0[b] + 1];
+            preds[at] = b;
+            pstart[s0[b] + 1] = at + 1;
+        }
+        if s1[b] >= 0 {
+            let at = pstart[s1[b] + 1];
+            preds[at] = b;
+            pstart[s1[b] + 1] = at + 1;
+        }
+        b += 1;
+    }
+    return Flow { n: n, start: start, end: end, s0: s0, s1: s1, pstart: pstart, preds: preds };
+}
+
+// Immediate dominators (Cooper, Harvey, Kennedy); -1 =
+// unreachable, block 0 is its own.
+pub fn flow_dominators(fl: &Flow) -> Vec<i32> {
+    let n = fl.n;
+    let mut order: Vec<i32> = Vec::new();
+    let mut num: Vec<i32> = opt_fill(n, -1);
+    let mut seen: Vec<i32> = opt_zeros(n);
+    let mut stack: Vec<i32> = Vec::new();
+    let mut idom: Vec<i32> = opt_fill(n, -1);
+    if n == 0 {
+        return opt_zeros(0);
+    }
+    // Entries: block * 4 + successors already visited.
+    stack.push(0);
+    seen[0] = 1;
+    while stack.len() > 0 {
+        let at = stack.len() - 1;
+        let b = stack[at] / 4;
+        let k = stack[at] % 4;
+        if k == 2 {
+            num[b] = order.len();
+            order.push(b);
+            stack.pop();
+            continue;
+        }
+        stack[at] = stack[at] + 1;
+        let mut s = fl.s0[b];
+        if k == 1 {
+            s = fl.s1[b];
+        }
+        if s >= 0 && seen[s] == 0 {
+            seen[s] = 1;
+            stack.push(s * 4);
+        }
+    }
+    idom[0] = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut o = order.len() - 1;
+        while o >= 0 {
+            let b = order[o];
+            o -= 1;
+            if b == 0 {
+                continue;
+            }
+            let mut new = -1;
+            let mut p = fl.pstart[b];
+            while p < fl.pstart[b + 1] {
+                let pred = fl.preds[p];
+                p += 1;
+                if idom[pred] < 0 {
+                    continue;
+                }
+                if new < 0 {
+                    new = pred;
+                    continue;
+                }
+                let mut x = pred;
+                while x != new {
+                    while num[x] < num[new] {
+                        x = idom[x];
+                    }
+                    while num[new] < num[x] {
+                        new = idom[new];
+                    }
+                }
+            }
+            if new != idom[b] {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    return idom;
+}
+
+// ---------- operands ----------
+
+pub fn opt_sub(from: &Vec<i32>, to: &Vec<i32>, t: i32) -> i32 {
+    let mut k = 0;
+    while k < from.len() {
+        if from[k] == t {
+            return to[k];
+        }
+        k += 1;
+    }
+    return t;
+}
+
+pub fn opt_sub_slot(rows: &mut Vec<i32>, i: i32, slot: i32, from: &Vec<i32>, to: &Vec<i32>) {
+    let p = i * IR_INS_STRIDE + slot;
+    rows[p] = opt_sub(from, to, rows[p]);
+}
+
+// Rename read operands of row `i`: from[k] becomes to[k]. An
+// operand that names a slot (address taken, array base, a Vec
+// changed in place, a dropped temp, a vector register pair) is
+// left alone. The row must own its `ich` segment.
+pub fn opt_map_uses(rows: &mut Vec<i32>, ich: &mut Vec<i32>, i: i32, from: &Vec<i32>, to: &Vec<i32>) {
+    let k = ir_ins_kind(&*rows, i);
+    let mut a = false;
+    let mut b = false;
+    let mut c = false;
+    let mut d = false;
+    let mut e = false;
+    let mut list = false;
+    if k == IR_COPY || k == IR_LOAD || k == IR_LOADOFF || k == IR_VECLEN || k == IR_VECDATA || k == IR_STRLEN || k == IR_SLICELEN || k == IR_SLICEDATA || k == IR_ENUMTAG || k == IR_ENUMPAYLOAD || k == IR_STRFROM || k == IR_BOXNEW || k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || k == IR_LOADSIZED || k == IR_VOLATILELOAD {
+        a = true;
+    } else if k == IR_BIN {
+        b = true;
+        c = true;
+    } else if k == IR_JUMPIF || k == IR_JUMPIFNOT || k == IR_UN || k == IR_PRINT || k == IR_ENUMNEW || k == IR_VECPUSH || k == IR_INDEXADDR {
+        b = true;
+    } else if k == IR_STORE || k == IR_STORESIZED || k == IR_VOLATILESTORE || k == IR_VECINDEXADDR || k == IR_SLICEINDEXADDR || k == IR_STRINDEX {
+        a = true;
+        b = true;
+    } else if k == IR_STOREOFF {
+        a = true;
+        c = true;
+    } else if k == IR_CALL || k == IR_ENUMNEWMULTI {
+        list = true;
+    } else if k == IR_DYNCALL {
+        a = true;
+        list = true;
+    } else if k == IR_RETURN {
+        a = ir_ins_a(&*rows, i) >= 0;
+    } else if k == IR_SLICENEW || k == IR_SLICEOFARRAY {
+        a = k == IR_SLICENEW;
+        b = true;
+        c = true;
+        d = true;
+    } else if k == IR_SIMD {
+        let op = ir_ins_a(&*rows, i);
+        if op == IR_SIMD_OP_SPLAT {
+            c = true;
+        } else if op == IR_SIMD_OP_EXTRACT {
+            d = true;
+        } else if op == IR_SIMD_OP_LOAD {
+            c = true;
+            d = true;
+        } else if op == IR_SIMD_OP_INSERT || op == IR_SIMD_OP_STORE {
+            d = true;
+            e = true;
+        }
+    } else if k == IR_ASM {
+        let lst = ir_ins_lst(&*rows, i);
+        let n = ir_ins_b(&*rows, i);
+        let mut q = 0;
+        while q < n {
+            if ich[lst + q * 4] == 0 {
+                ich[lst + q * 4 + 2] = opt_sub(from, to, ich[lst + q * 4 + 2]);
+            }
+            q += 1;
+        }
+        return;
+    }
+    if a {
+        opt_sub_slot(&mut *rows, i, 2, from, to);
+    }
+    if b {
+        opt_sub_slot(&mut *rows, i, 3, from, to);
+    }
+    if c {
+        opt_sub_slot(&mut *rows, i, 4, from, to);
+    }
+    if d {
+        opt_sub_slot(&mut *rows, i, 5, from, to);
+    }
+    if e {
+        opt_sub_slot(&mut *rows, i, 6, from, to);
+    }
+    if list {
+        let lst = ir_ins_lst(&*rows, i);
+        let n = ir_ins_llen(&*rows, i);
+        let mut q = 0;
+        while q < n {
+            ich[lst + q] = opt_sub(from, to, ich[lst + q]);
+            q += 1;
+        }
+    }
+}
+
+pub fn flow_is_float_bin(op: i32) -> bool {
+    return op >= IR_BIN_FADD && op <= IR_BIN_FGE;
+}
+
+// Temps some instruction reaches through memory (`pinned_temps`
+// in `src/regalloc.rs`). `runs` is `IrProgram::fn_multi`.
+// Returns false when the function has inline asm (every temp
+// is pinned then).
+pub fn ra_pinned(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, f: i32, runs: &Vec<i32>, pinned: &mut Vec<i32>) -> bool {
+    let n = pinned.len();
+    let mut asm_free = true;
+    let mut buf: Vec<i32> = Vec::new();
+    if runs.len() > 0 {
+        let mut r = runs[f];
+        while r < runs[f + 1] {
+            let mut t = runs[r];
+            let end = t + runs[r + 1];
+            while t < end {
+                buf.push(t);
+                t += 1;
+            }
+            r += 2;
+        }
+    }
+    let mut i = lo;
+    while i < lo + ni {
+        let k = ir_ins_kind(rows, i);
+        if k == IR_ASM {
+            asm_free = false;
+        }
+        if k == IR_ADDROF || k == IR_INDEXADDR {
+            buf.push(ir_ins_a(rows, i));
+        }
+        if k == IR_SIMD || k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || (k == IR_UN && ir_ins_a(rows, i) == IR_UN_NEGFLOAT) || (k == IR_BIN && flow_is_float_bin(ir_ins_a(rows, i))) {
+            opt_defs(rows, i, &mut buf);
+            opt_uses(rows, ich, i, &mut buf);
+        }
+        i += 1;
+    }
+    let mut b = 0;
+    while b < buf.len() {
+        let t = buf[b];
+        if t >= 0 && t < n {
+            pinned[t] = 1;
+        }
+        b += 1;
+    }
+    if !asm_free {
+        b = 0;
+        while b < n {
+            pinned[b] = 1;
+            b += 1;
+        }
+    }
+    return asm_free;
+}

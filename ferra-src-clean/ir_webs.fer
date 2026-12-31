@@ -1,0 +1,342 @@
+// Splits a temp that is used for unrelated values (the same `i`
+// in two loops) into one temp per value, so that each gets its
+// own register (docs/design/REGALLOC-V2.md, section
+// "Optimiser"). Mirrors src/webs.rs.
+//
+// A *web* is a set of writes that reach a common read.
+// Union-find over the writes and over one node per (block, temp
+// live on entry). Temps reached through memory keep their name.
+
+mod ir_ir;
+mod ir_flow;
+mod ir_rows;
+
+// Functions where blocks x temps would cost too much memory (in
+// words of 32 temps).
+pub const WEBS_MAX_WORDS: i32 = 2000000;
+
+pub fn webs_find(up: &mut Vec<i32>, x_in: i32) -> i32 {
+    let mut x = x_in;
+    while up[x] != x {
+        let y = up[up[x]];
+        up[x] = y;
+        x = y;
+    }
+    return x;
+}
+
+// Name of the web of `node` for candidate `c` (temp `t`).
+pub fn webs_name(up: &mut Vec<i32>, name: &mut Vec<i32>, taken: &mut Vec<i32>, holder: &mut Vec<i32>, node: i32, c: i32, t: i32) -> i32 {
+    if node < 0 {
+        return t; // unreachable code
+    }
+    let root = webs_find(&mut *up, node);
+    if name[root] < 0 {
+        if taken[c] == 1 {
+            name[root] = holder[0];
+            holder[0] = holder[0] + 1;
+        } else {
+            taken[c] = 1;
+            name[root] = t;
+        }
+    }
+    return name[root];
+}
+
+// `params` holds [temp, rooted] pairs: the parameters and the
+// hidden out-pointer. Renames in `rows`/`ich`; `holder[0]` is
+// the number of temps.
+pub fn opt_webs_split(rows: &mut Vec<i32>, ich: &mut Vec<i32>, params: &Vec<i32>, f: i32, runs: &Vec<i32>, holder: &mut Vec<i32>) {
+    let n = holder[0];
+    let count = opt_row_count(&*rows);
+    let mut buf: Vec<i32> = Vec::new();
+    let mut writes: Vec<i32> = opt_zeros(n);
+    let mut is_param: Vec<i32> = opt_zeros(n);
+    let mut p = 0;
+    while p < params.len() {
+        writes[params[p]] += 1;
+        is_param[params[p]] = 1;
+        p += 2;
+    }
+    let mut twice = false;
+    let mut i = 0;
+    while i < count {
+        buf.clear();
+        opt_defs(&*rows, i, &mut buf);
+        let mut k = 0;
+        while k < buf.len() {
+            writes[buf[k]] += 1;
+            if writes[buf[k]] > 1 {
+                twice = true;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    if !twice {
+        return;
+    }
+    // Temps that cannot be renamed: reached through memory, or in
+    // an operand `opt_map_uses` leaves alone.
+    let mut fixed: Vec<i32> = opt_zeros(n);
+    ra_pinned(&*rows, &*ich, 0, count, f, runs, &mut fixed);
+    i = 0;
+    while i < count {
+        let kind = ir_ins_kind(&*rows, i);
+        if kind == IR_VECPUSH || kind == IR_SLICEOFARRAY {
+            fixed[ir_ins_a(&*rows, i)] = 1;
+        }
+        if kind == IR_DROP {
+            fixed[ir_ins_b(&*rows, i)] = 1;
+        }
+        i += 1;
+    }
+    let mut id: Vec<i32> = opt_fill(n, -1);
+    let mut temps: Vec<i32> = Vec::new();
+    let mut t = 0;
+    while t < n {
+        if writes[t] > 1 && fixed[t] == 0 {
+            id[t] = temps.len();
+            temps.push(t);
+        }
+        t += 1;
+    }
+    let nc = temps.len();
+    if nc == 0 {
+        return;
+    }
+    let fl = flow_of(&*rows);
+    let nb = fl.n;
+    let words = (nc + 31) / 32;
+    if nb * words > WEBS_MAX_WORDS {
+        return;
+    }
+
+    // Liveness of the candidates.
+    let mut live: Vec<i32> = opt_zeros(nb * words);
+    let mut written: Vec<i32> = opt_zeros(nb * words);
+    let mut b = 0;
+    while b < nb {
+        let base = b * words;
+        i = fl.start[b];
+        while i < fl.end[b] {
+            buf.clear();
+            opt_uses(&*rows, &*ich, i, &mut buf);
+            let mut k = 0;
+            while k < buf.len() {
+                let c = id[buf[k]];
+                if c >= 0 {
+                    let bit = 1 << (c & 31);
+                    if written[base + (c >> 5)] & bit == 0 {
+                        live[base + (c >> 5)] = live[base + (c >> 5)] | bit;
+                    }
+                }
+                k += 1;
+            }
+            buf.clear();
+            opt_defs(&*rows, i, &mut buf);
+            k = 0;
+            while k < buf.len() {
+                let c = id[buf[k]];
+                if c >= 0 {
+                    written[base + (c >> 5)] = written[base + (c >> 5)] | (1 << (c & 31));
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        b = nb - 1;
+        while b >= 0 {
+            let x = fl.s0[b];
+            let y = fl.s1[b];
+            let mut w = 0;
+            while w < words {
+                let mut out = 0;
+                if x >= 0 {
+                    out = live[x * words + w];
+                }
+                if y >= 0 {
+                    out = out | live[y * words + w];
+                }
+                let old = live[b * words + w];
+                let v = old | (out & (written[b * words + w] ^ (0 - 1)));
+                if v != old {
+                    live[b * words + w] = v;
+                    changed = true;
+                }
+                w += 1;
+            }
+            b -= 1;
+        }
+    }
+
+    // Nodes: 0..nc = the value on function entry, then the
+    // entries of each block (ent_c / ent_node), then the writes.
+    let mut up: Vec<i32> = Vec::new();
+    let mut c0 = 0;
+    while c0 < nc {
+        up.push(c0);
+        c0 += 1;
+    }
+    let mut ent_start: Vec<i32> = Vec::new();
+    let mut ent_c: Vec<i32> = Vec::new();
+    let mut ent_node: Vec<i32> = Vec::new();
+    ent_start.reserve(nb + 1);
+    b = 0;
+    while b < nb {
+        ent_start.push(ent_c.len());
+        let mut w = 0;
+        while w < words {
+            let mut bits = live[b * words + w];
+            let mut c = w * 32;
+            while bits != 0 {
+                if bits & 1 != 0 {
+                    ent_c.push(c);
+                    if b == 0 {
+                        ent_node.push(up.len());
+                        up.push(c);
+                    } else {
+                        ent_node.push(up.len());
+                        up.push(up.len());
+                    }
+                }
+                bits = bits >> 1;
+                c += 1;
+            }
+            w += 1;
+        }
+        b += 1;
+    }
+    ent_start.push(ent_c.len());
+
+    // Which node each candidate operand reads or writes:
+    // [row, write?, temp, node], in program order.
+    let mut acc: Vec<i32> = Vec::new();
+    let mut now: Vec<i32> = opt_fill(nc, -1);
+    b = 0;
+    while b < nb {
+        let mut c = 0;
+        while c < nc {
+            if b == 0 {
+                now[c] = c;
+            } else {
+                now[c] = -1;
+            }
+            c += 1;
+        }
+        let mut e = ent_start[b];
+        while e < ent_start[b + 1] {
+            now[ent_c[e]] = ent_node[e];
+            e += 1;
+        }
+        i = fl.start[b];
+        while i < fl.end[b] {
+            buf.clear();
+            opt_uses(&*rows, &*ich, i, &mut buf);
+            let mut k = 0;
+            while k < buf.len() {
+                let cu = id[buf[k]];
+                if cu >= 0 {
+                    acc.push(i);
+                    acc.push(0);
+                    acc.push(buf[k]);
+                    acc.push(now[cu]);
+                }
+                k += 1;
+            }
+            buf.clear();
+            opt_defs(&*rows, i, &mut buf);
+            k = 0;
+            while k < buf.len() {
+                let cd = id[buf[k]];
+                if cd >= 0 {
+                    let node = up.len();
+                    up.push(node);
+                    now[cd] = node;
+                    acc.push(i);
+                    acc.push(1);
+                    acc.push(buf[k]);
+                    acc.push(node);
+                }
+                k += 1;
+            }
+            i += 1;
+        }
+        let mut side = 0;
+        while side < 2 {
+            let mut s = fl.s0[b];
+            if side == 1 {
+                s = fl.s1[b];
+            }
+            if s >= 0 {
+                e = ent_start[s];
+                while e < ent_start[s + 1] {
+                    let v = now[ent_c[e]];
+                    if v >= 0 {
+                        let x = webs_find(&mut up, v);
+                        let y = webs_find(&mut up, ent_node[e]);
+                        if x < y {
+                            up[y] = x;
+                        } else {
+                            up[x] = y;
+                        }
+                    }
+                    e += 1;
+                }
+            }
+            side += 1;
+        }
+        b += 1;
+    }
+
+    // The web of the entry value (else the first one met) keeps
+    // the name.
+    let mut name: Vec<i32> = opt_fill(up.len(), -1);
+    let mut taken: Vec<i32> = opt_zeros(nc);
+    let mut e0 = 0;
+    while e0 < ent_start[1] {
+        is_param[temps[ent_c[e0]]] = 1;
+        e0 += 1;
+    }
+    let mut c1 = 0;
+    while c1 < nc {
+        if is_param[temps[c1]] == 1 {
+            let root = webs_find(&mut up, c1);
+            name[root] = temps[c1];
+            taken[c1] = 1;
+        }
+        c1 += 1;
+    }
+    let mut from: Vec<i32> = Vec::new();
+    let mut to: Vec<i32> = Vec::new();
+    let mut q = 0;
+    while q < acc.len() {
+        let row = acc[q];
+        from.clear();
+        to.clear();
+        while q < acc.len() && acc[q] == row && acc[q + 1] == 0 {
+            let tu = acc[q + 2];
+            let nu = webs_name(&mut up, &mut name, &mut taken, &mut *holder, acc[q + 3], id[tu], tu);
+            if nu != tu {
+                from.push(tu);
+                to.push(nu);
+            }
+            q += 4;
+        }
+        if from.len() > 0 {
+            opt_map_uses(&mut *rows, &mut *ich, row, &from, &to);
+        }
+        while q < acc.len() && acc[q] == row {
+            // Only a plain destination can be a candidate.
+            let td = acc[q + 2];
+            let nd = webs_name(&mut up, &mut name, &mut taken, &mut *holder, acc[q + 3], id[td], td);
+            ir_ins_set(&mut *rows, row, 1, nd);
+            q += 4;
+        }
+    }
+}

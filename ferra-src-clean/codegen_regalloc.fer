@@ -23,7 +23,8 @@
 //   cg[CG_HDR + 2 * n + t]    ... and its value
 
 mod ir_ir;
-mod ir_opt;
+mod ir_flow;
+mod ir_rows;
 
 pub const CG_N: i32 = 0;
 pub const CG_LS_POS: i32 = 1;
@@ -69,10 +70,6 @@ pub fn ra_fill(n: i32, v: i32) -> Vec<i32> {
         i += 1;
     }
     return out;
-}
-
-pub fn ra_is_float_bin(op: i32) -> bool {
-    return op >= IR_BIN_FADD && op <= IR_BIN_FGE;
 }
 
 // RSI, RDI, R8..R11: free inside runs of inline instructions
@@ -174,59 +171,6 @@ pub fn ra_hash(s: &str) -> i32 {
     return h;
 }
 
-// Temps some instruction reaches through memory (`pinned_temps`
-// in `src/regalloc.rs`). `runs` is `IrProgram::fn_multi`.
-// Returns false when the function has inline asm (every temp
-// is pinned then).
-pub fn ra_pinned(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, f: i32, runs: &Vec<i32>, pinned: &mut Vec<i32>) -> bool {
-    let n = pinned.len();
-    let mut asm_free = true;
-    let mut buf: Vec<i32> = Vec::new();
-    if runs.len() > 0 {
-        let mut r = runs[f];
-        while r < runs[f + 1] {
-            let mut t = runs[r];
-            let end = t + runs[r + 1];
-            while t < end {
-                buf.push(t);
-                t += 1;
-            }
-            r += 2;
-        }
-    }
-    let mut i = lo;
-    while i < lo + ni {
-        let k = ir_ins_kind(rows, i);
-        if k == IR_ASM {
-            asm_free = false;
-        }
-        if k == IR_ADDROF || k == IR_INDEXADDR {
-            buf.push(ir_ins_a(rows, i));
-        }
-        if k == IR_SIMD || k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || (k == IR_UN && ir_ins_a(rows, i) == IR_UN_NEGFLOAT) || (k == IR_BIN && ra_is_float_bin(ir_ins_a(rows, i))) {
-            opt_defs(rows, i, &mut buf);
-            opt_uses(rows, ich, i, &mut buf);
-        }
-        i += 1;
-    }
-    let mut b = 0;
-    while b < buf.len() {
-        let t = buf[b];
-        if t >= 0 && t < n {
-            pinned[t] = 1;
-        }
-        b += 1;
-    }
-    if !asm_free {
-        b = 0;
-        while b < n {
-            pinned[b] = 1;
-            b += 1;
-        }
-    }
-    return asm_free;
-}
-
 // Emission shortcuts, decided before allocation (`Shortcuts`
 // in `src/regalloc.rs`): `fuse[i]` is 1 for a compare emitted
 // as `cmp; jcc` with the jump after it, 2 for an element
@@ -254,7 +198,7 @@ pub fn ra_shortcuts(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, pinned: &
         let mut only_first = false;
         let mut none_bad = false;
         if k == IR_BIN {
-            none_bad = !ra_is_float_bin(ir_ins_a(rows, row));
+            none_bad = !flow_is_float_bin(ir_ins_a(rows, row));
         }
         if k == IR_COPY || k == IR_CALL || k == IR_RETURN {
             none_bad = true;
