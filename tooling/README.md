@@ -36,8 +36,8 @@ script prints the line to add (for example
 
 ## What it does
 
-1. Detects the OS and architecture (`linux-x86_64` now; `windows-x86_64`
-   and `macos-aarch64` / `macos-x86_64` are recognised but have no
+1. Detects the OS and architecture (`linux-x86_64` and `windows-x86_64`;
+   `macos-aarch64` / `macos-x86_64` are recognised but have no
    release binary yet — see below).
 2. Resolves the version: `--version <tag>` (a leading `v` is optional),
    or the latest release via the GitHub API
@@ -86,29 +86,16 @@ Environment (test hooks and private-repo access):
 | Platform | Status |
 |---|---|
 | `linux-x86_64` | Supported — asset `ferra-<version>-linux-x86_64` |
-| `windows-x86_64` | Script ready — **no Windows release binary is published yet** |
+| `windows-x86_64` | Supported since v4.13.0 — asset `ferra-<version>-windows-x86_64.exe` |
 | `macos-aarch64` / `macos-x86_64` | Script ready — **no macOS release binary is published yet** |
 
-## Current limitation — releases have no assets yet
+## Release assets
 
-As measured on 2026-12-09, the published releases on GitHub
-(`v1.3.0`, `v2.0.0`) have **no assets attached** — the GitHub API
-returns an empty asset list for both, and downloading
-`.../releases/download/v1.3.0/ferra-1.3.0-linux-x86_64` returns
-HTTP 404. Until a release publishes the binary, the installer
-fails with a clear error naming the missing asset. The download
-flow was verified end-to-end against a local mirror serving the
-real v1.3.0 binary (see "Testing" below).
-
-To make a release installable, attach the binary and a checksums
-file when creating it (from the repo root):
-
-```sh
-cd release
-sha256sum ferra-1.3.0-linux-x86_64 > ferra-1.3.0-SHA256SUMS
-# (append one line per platform asset, same format)
-gh release upload v1.3.0 ferra-1.3.0-linux-x86_64 ferra-1.3.0-SHA256SUMS
-```
+`.github/workflows/release.yml` builds both binaries on a version tag, runs
+the gates and publishes them with `ferra-<version>-SHA256SUMS` (the file the
+installers read) and `checksums.txt` (the same content). Releases before
+v4.13.0 have no Windows binary, and v4.9.0 has only `checksums.txt`, so the
+installer warns and does not verify it.
 
 ## Testing
 

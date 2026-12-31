@@ -18,7 +18,7 @@
 #
 # Platform support:
 #   linux-x86_64    supported now (release asset ferra-<ver>-linux-x86_64)
-#   windows-x86_64  TODO — no Windows release binary is published yet
+#   windows-x86_64  published since v4.13.0 (Git Bash; or use install.ps1)
 #   macos-aarch64 / macos-x86_64
 #                    TODO — no macOS release binary is published yet
 # On an unsupported platform the download fails with a clear error
@@ -95,7 +95,7 @@ case "$ARCH" in
 esac
 PLATFORM="$OS_ID-$ARCH_ID"
 case "$PLATFORM" in
-    linux-x86_64) ;;
+    linux-x86_64|windows-x86_64) ;;
     *) echo "note: no Ferra release binary is published for $PLATFORM yet." >&2
        echo "note: the installer will try the download and fail clearly if the asset is missing." >&2 ;;
 esac

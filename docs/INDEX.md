@@ -78,7 +78,7 @@ For current project status, start with `.agents/plan.md`.
 
 ## Release notes (`docs/releases/`)
 
-- `docs/releases/RELEASE-v1.0.md`, `docs/releases/RELEASE-v1.2.md`, `docs/releases/RELEASE-v1.3.md`, `docs/releases/RELEASE-v2.0.md`, `docs/releases/RELEASE-v2.1.0.md`, `docs/releases/RELEASE-v3.0.0.md`, `docs/releases/RELEASE-v3.1.0.md`, `docs/releases/RELEASE-v3.2.0.md`, `docs/releases/RELEASE-v3.3.0.md`, `docs/releases/RELEASE-v3.4.0.md`, `docs/releases/RELEASE-v4.0.0.md`, `docs/releases/RELEASE-v4.1.0.md`, `docs/releases/RELEASE-v4.2.0.md`, `docs/releases/RELEASE-v4.3.0.md`, `docs/releases/RELEASE-v4.3.1.md`, `docs/releases/RELEASE-v4.4.0.md`, `docs/releases/RELEASE-v4.5.0.md`, `docs/releases/RELEASE-v4.7.0.md`, `docs/releases/RELEASE-v4.10.1.md`
+- `docs/releases/RELEASE-v1.0.md`, `docs/releases/RELEASE-v1.2.md`, `docs/releases/RELEASE-v1.3.md`, `docs/releases/RELEASE-v2.0.md`, `docs/releases/RELEASE-v2.1.0.md`, `docs/releases/RELEASE-v3.0.0.md`, `docs/releases/RELEASE-v3.1.0.md`, `docs/releases/RELEASE-v3.2.0.md`, `docs/releases/RELEASE-v3.3.0.md`, `docs/releases/RELEASE-v3.4.0.md`, `docs/releases/RELEASE-v4.0.0.md`, `docs/releases/RELEASE-v4.1.0.md`, `docs/releases/RELEASE-v4.2.0.md`, `docs/releases/RELEASE-v4.3.0.md`, `docs/releases/RELEASE-v4.3.1.md`, `docs/releases/RELEASE-v4.4.0.md`, `docs/releases/RELEASE-v4.5.0.md`, `docs/releases/RELEASE-v4.7.0.md`, `docs/releases/RELEASE-v4.10.1.md`, `docs/releases/RELEASE-v4.13.0.md`
 
 ## Tooling
 

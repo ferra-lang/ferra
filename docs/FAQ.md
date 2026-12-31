@@ -113,11 +113,11 @@ yet; building from this repo is the install.
 
 | Area | Status |
 |---|---|
-| Prebuilt Linux x86-64 binary (static ELF, no Rust needed to run it) | shipped (latest: v4.5.0 release) |
+| Prebuilt Linux x86-64 binary (static ELF, no Rust needed to run it) | shipped (static since v4.13.0; v4.9.0 needs glibc) |
 | Build from source with `cargo build --release` | shipped |
 | Installer scripts (`tooling/install.sh`, `tooling/install.ps1`) | shipped |
 | `cargo install` package | not yet |
-| Windows binary in the release | not yet (cross-compile with `--target windows-x86_64`, see §5) |
+| Windows binary in the release | shipped (since v4.13.0) |
 
 ---
 
@@ -222,7 +222,7 @@ All of these are in `examples/` and run correctly:
 | Linux x86-64 (ELF64, System V ABI) — primary target | shipped |
 | Windows x86-64 (`--target windows-x86_64`, PE32+) | shipped (v1.3), verified under Wine 9.0: `fib` = 55, `hello, ferra`, `wc` = 4 13 75, threads 5050/4000, channels mpsc 1000 |
 | macOS (Mach-O) | implemented (Intel x86-64 + ARM64), **structural verification only** — no binary executed on a real Mac yet; see `docs/VERIFICATION.md` §§3–4 for the exact manual steps. The Intel `ferra_argc` bug (B1) is fixed in code + regression test in v3.3, execution still unproven |
-| Real-Windows execution (not Wine) | not verified |
+| Real-Windows execution (not Wine) | verified for v4.13.0 on Windows 11 and in the release workflow: fib 55, wc 4 13 75, threads 5050/4000 |
 | Windows: console subsystem only, unsigned `.exe`, no `--emit-asm`, no `ferra run` for Windows binaries on Linux | known limits |
 
 ### 5.4 Package manager (v2.0)

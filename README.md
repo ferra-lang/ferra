@@ -4,7 +4,7 @@
 
 **A self-hosted, memory-safe systems programming language with a native-code toolchain.**
 
-![version](https://img.shields.io/badge/version-4.12.3-orange)
+![version](https://img.shields.io/badge/version-4.13.0-orange)
 ![targets](https://img.shields.io/badge/targets-x86--64%20%7C%20ARM64%20%7C%20FerOS-blue)
 ![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![self-hosted](https://img.shields.io/badge/self--hosted-yes-success)
@@ -71,7 +71,7 @@ fn main() {
 | Target | Format | Status |
 |---|---|---|
 | `linux-x86_64` | ELF64 | Primary — full test suite |
-| `windows-x86_64` | PE32+ | Verified under Wine |
+| `windows-x86_64` | PE32+ | Runs natively; checked on Windows in CI |
 | `macos-x86_64` | Mach-O | Structural verification only |
 | `macos-aarch64` | Mach-O | Structural verification only |
 | `freestanding-x86_64` | ELF64, Multiboot2 | No OS underneath; boot under QEMU |
@@ -81,18 +81,20 @@ Project status and roadmap: [`.agents/plan.md`](.agents/plan.md).
 
 ## Install
 
-### Prebuilt binary (Linux x86-64)
+### Prebuilt binary (Linux and Windows x86-64)
 
 ```sh
 curl -fsSL -o install.sh \
   https://raw.githubusercontent.com/ferra-lang/ferra/main/tooling/install.sh
 sh install.sh                     # latest release → ~/.local/bin
-sh install.sh --version v4.7.0    # latest published release
+sh install.sh --version v4.13.0   # a specific release
 ```
 
-The installer verifies the SHA-256 checksum. The release binary is a
-static ELF; no Rust toolchain is needed to run it. Options and the
-Windows installer (`install.ps1`) are described in
+On Windows, download and run `tooling/install.ps1`, or take
+`ferra-<version>-windows-x86_64.exe` from the release page.
+
+Both installers verify the SHA-256 checksum. The binaries are
+self-contained; no Rust toolchain is needed. Options are described in
 [`tooling/README.md`](tooling/README.md).
 
 ### From source
@@ -103,7 +105,7 @@ Requires a stable Rust toolchain.
 git clone https://github.com/ferra-lang/ferra
 cd ferra
 cargo build --release
-./target/release/ferra --version  # ferra 4.12.1
+./target/release/ferra --version  # ferra 4.13.0
 ```
 
 ## Quick start

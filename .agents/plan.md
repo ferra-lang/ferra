@@ -1,8 +1,9 @@
 # Ferra — Project Plan
 
 Living plan for the Ferra programming language. All docs in English.
-Updated: 2026-12-31. Current version: **4.12.3** (local branch
-`ergonomics-4.12`, not pushed/released; before it 4.11.0: gaps batch: Windows CI stub, `HashMap::entries`, ui widgets, `std::time`/`std::io` on Windows + macOS ARM64, closures; release pending CI; v4.10.1/v4.10.0 remain unreleased, v4.9.0 was previously released).
+Updated: 2026-12-31. Current version: **4.13.0**
+(release workflow publishes on the tag, notes `docs/releases/RELEASE-v4.13.0.md`;
+v4.10.0-v4.12.3 were never published and are part of it; before it 4.11.0: gaps batch: Windows CI stub, `HashMap::entries`, ui widgets, `std::time`/`std::io` on Windows + macOS ARM64, closures; last published before it: v4.9.0).
 v3.1.0 was released 2026-12-10 (freestanding mode, raw pointers,
 inline asm, `volatile`); v3.2.0 adds concurrency complete
 (atomics, `sleep`/`yield_now`, scoped threads, channel

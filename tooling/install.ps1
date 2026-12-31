@@ -14,9 +14,8 @@
 # tools.
 #
 # Platform support:
-#   windows-x86_64  script is ready, but NO Windows release binary is
-#                    published yet — the download will fail with a clear
-#                    error naming the missing asset until one is published.
+#   windows-x86_64  published since v4.13.0; older releases have no
+#                    Windows binary and fail with a clear error.
 #   linux-x86_64    use tooling/install.sh instead.
 #   macOS            use tooling/install.sh instead (no macOS binary yet).
 #
@@ -56,8 +55,6 @@ if (-not [Environment]::Is64BitOperatingSystem) {
     throw "Ferra needs a 64-bit Windows; 32-bit is not supported."
 }
 $Platform = "windows-x86_64"
-Write-Host "note: no Ferra release binary is published for $Platform yet."
-Write-Host "note: the installer will try the download and fail clearly if the asset is missing."
 
 # --- resolve the version ---------------------------------------------------
 if (-not $Version) {
