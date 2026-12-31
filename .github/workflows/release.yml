@@ -25,7 +25,9 @@ jobs:
       - run: cargo build --release
       - name: Driver suite of the Ferra-written compiler
         run: |
-          ./target/release/ferra run ferra-src-clean/test_driver.fer | tee driver.txt | tail -n 5
+          # The build cases write here; the suite does not create it.
+          mkdir -p ferra-src/driver_out
+          ./target/release/ferra run ferra-src-clean/test_driver.fer | tee driver.txt | grep -E "^(FAIL|DRIVER)"
           grep -Eq "(^|[^0-9])0 failed" driver.txt
       - name: Bootstrap (stage 2 == stage 3)
         run: |
