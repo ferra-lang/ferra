@@ -111,6 +111,7 @@ pub fn opt_local_simplify(rows: &Vec<i32>, ich: &mut Vec<i32>, ntemps: i32) -> V
     let mut def_ver: Vec<i32> = opt_zeros(n);
     let mut epoch = 1;
     let mut out: Vec<i32> = Vec::new();
+    out.reserve(rows.len());
     let count = opt_row_count(rows);
     let mut i = 0;
     while i < count {
@@ -132,7 +133,7 @@ pub fn opt_local_simplify(rows: &Vec<i32>, ich: &mut Vec<i32>, ntemps: i32) -> V
         // Drop's source, VecPush's Vec temp, IndexAddr's and
         // SliceOfArray's array base, and SIMD vector operands
         // are never rewritten (slot identity matters).
-        if kind == IR_COPY || kind == IR_STRFROM || kind == IR_BOXNEW || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_LOAD || kind == IR_LOADSIZED || kind == IR_VOLATILELOAD || kind == IR_LOADOFF {
+        if kind == IR_COPY || kind == IR_STRFROM || kind == IR_BOXNEW || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_FLOATTOBITS32 || kind == IR_BITS32TOFLOAT || kind == IR_LOAD || kind == IR_LOADSIZED || kind == IR_VOLATILELOAD || kind == IR_LOADOFF {
             a = opt_resolve(a, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
         } else if kind == IR_UN || kind == IR_PRINT || kind == IR_JUMPIF || kind == IR_JUMPIFNOT || kind == IR_ENUMNEW {
             b = opt_resolve(b, &copy_src, &copy_epoch, &copy_ver, &def_ver, epoch);
@@ -463,6 +464,7 @@ pub fn opt_remove_unreachable(rows: &Vec<i32>) -> Vec<i32> {
         }
     }
     let mut out: Vec<i32> = Vec::new();
+    out.reserve(rows.len());
     let mut i = 0;
     while i < count {
         if reach[i] == 1 {
@@ -523,7 +525,7 @@ pub fn opt_thread_jumps(rows_in: &Vec<i32>) -> Vec<i32> {
             }
             t += 1;
         }
-        let mut out: Vec<i32> = Vec::new();
+        let mut kept = 0;
         let mut i2 = 0;
         while i2 < count {
             let kind = ir_ins_kind(&rows, i2);
@@ -545,11 +547,12 @@ pub fn opt_thread_jumps(rows_in: &Vec<i32>) -> Vec<i32> {
             if remove {
                 changed = 1;
             } else {
-                opt_push_row(&mut out, &rows, i2);
+                opt_keep_row(&mut rows, i2, kept);
+                kept += 1;
             }
             i2 += 1;
         }
-        rows = out;
+        rows.truncate(kept * IR_INS_STRIDE);
         if changed == 0 {
             break;
         }
@@ -717,6 +720,7 @@ pub fn opt_mark_indirect(rows: &Vec<i32>, ich: &Vec<i32>, use_count: &mut Vec<i3
 }
 
 pub fn opt_dead_code(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Vec<i32> {
+    let mut use_count: Vec<i32> = opt_zeros(ntemps);
     let mut ds: Vec<i32> = Vec::new();
     let mut us: Vec<i32> = Vec::new();
     let mut rows: Vec<i32> = ir_opt_copy_i32(rows_in);
@@ -724,7 +728,11 @@ pub fn opt_dead_code(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Vec<i32
     while again {
         again = false;
         let count = opt_row_count(&rows);
-        let mut use_count: Vec<i32> = opt_zeros(ntemps);
+        let mut z = 0;
+        while z < ntemps {
+            use_count[z] = 0;
+            z += 1;
+        }
         let mut i = 0;
         while i < count {
             us.clear();
@@ -740,7 +748,7 @@ pub fn opt_dead_code(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Vec<i32
             i += 1;
         }
         opt_mark_indirect(&rows, ich, &mut use_count);
-        let mut out: Vec<i32> = Vec::new();
+        let mut kept = 0;
         let mut j = 0;
         while j < count {
             let mut remove = false;
@@ -762,11 +770,12 @@ pub fn opt_dead_code(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Vec<i32
             if remove {
                 again = true;
             } else {
-                opt_push_row(&mut out, &rows, j);
+                opt_keep_row(&mut rows, j, kept);
+                kept += 1;
             }
             j += 1;
         }
-        rows = out;
+        rows.truncate(kept * IR_INS_STRIDE);
     }
     return rows;
 }
@@ -1513,6 +1522,7 @@ pub fn opt_bounds_check_elim(rows_in: &Vec<i32>, ntemps_holder: &mut Vec<i32>) -
     ntemps_holder[0] = next_temp;
     // Rebuild: mark replaced positions, emit replacements.
     let mut out: Vec<i32> = Vec::new();
+    out.reserve(rows.len());
     let mut r = 0;
     while r < count {
         let mut ti = -1;
@@ -1620,7 +1630,7 @@ pub fn opt_copy_back_elim(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Ve
                         let dk = ir_ins_kind(&rows, d);
                         let mut renameable = false;
                         if !two_slot && ir_ins_dest(&rows, d) == t {
-                            if dk == IR_CONST || dk == IR_FLOATCONST || dk == IR_COPY || dk == IR_BIN || dk == IR_UN || dk == IR_LOAD || dk == IR_LOADOFF || dk == IR_INTTOFLOAT || dk == IR_FLOATTOINT || dk == IR_FLOATTOFLOAT || dk == IR_VECLEN || dk == IR_VECDATA || dk == IR_SLICELEN || dk == IR_SLICEDATA || dk == IR_STRLEN || dk == IR_INDEXADDR || dk == IR_VECINDEXADDR || dk == IR_SLICEINDEXADDR || dk == IR_ENUMTAG || dk == IR_ENUMPAYLOAD || dk == IR_STRINDEX {
+                            if dk == IR_CONST || dk == IR_FLOATCONST || dk == IR_COPY || dk == IR_BIN || dk == IR_UN || dk == IR_LOAD || dk == IR_LOADOFF || dk == IR_INTTOFLOAT || dk == IR_FLOATTOINT || dk == IR_FLOATTOFLOAT || dk == IR_FLOATTOBITS32 || dk == IR_BITS32TOFLOAT || dk == IR_VECLEN || dk == IR_VECDATA || dk == IR_SLICELEN || dk == IR_SLICEDATA || dk == IR_STRLEN || dk == IR_INDEXADDR || dk == IR_VECINDEXADDR || dk == IR_SLICEINDEXADDR || dk == IR_ENUMTAG || dk == IR_ENUMPAYLOAD || dk == IR_STRINDEX {
                                 renameable = true;
                             }
                             if (dk == IR_CALL || dk == IR_DYNCALL) && ir_ins_dest(&rows, d) == t {
@@ -1680,6 +1690,7 @@ pub fn opt_copy_back_elim(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Ve
         return ir_opt_copy_i32(&rows);
     }
     let mut out: Vec<i32> = Vec::new();
+    out.reserve(rows.len());
     let mut r2 = 0;
     while r2 < count {
         if remove[r2] == 0 {
@@ -2010,6 +2021,7 @@ pub fn opt_licm(rows_in: &Vec<i32>, ich: &Vec<i32>, ntemps: i32) -> Vec<i32> {
             // Rebuild: rows[..header] + hoisted (in original
             // order) + rows[header..] without hoisted.
             let mut out: Vec<i32> = Vec::new();
+            out.reserve(rows.len());
             let mut p = 0;
             while p < header {
                 opt_push_row(&mut out, &rows, p);
@@ -2291,7 +2303,7 @@ pub fn opt_remap_row(
     if dest >= 0 {
         dest += base;
     }
-    if kind == IR_COPY || kind == IR_STRFROM || kind == IR_BOXNEW || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_ADDROF || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_LOAD || kind == IR_LOADSIZED || kind == IR_VOLATILELOAD || kind == IR_LOADOFF {
+    if kind == IR_COPY || kind == IR_STRFROM || kind == IR_BOXNEW || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_ADDROF || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_FLOATTOBITS32 || kind == IR_BITS32TOFLOAT || kind == IR_LOAD || kind == IR_LOADSIZED || kind == IR_VOLATILELOAD || kind == IR_LOADOFF {
         a += base;
     } else if kind == IR_UN || kind == IR_PRINT || kind == IR_ENUMNEW || kind == IR_DROP {
         b += base;
@@ -2504,6 +2516,7 @@ pub fn opt_inline_round(
         let mut cur_ntemps = meta_snap[cbase + 4];
         let mut budget = 400;
         let mut out_rows: Vec<i32> = Vec::new();
+        out_rows.reserve(ins_len * IR_INS_STRIDE);
         let mut r = 0;
         while r < ins_len {
             let row = ins_start + r;
@@ -2680,6 +2693,7 @@ pub fn opt_panic_layout(rows_in: &Vec<i32>) -> Vec<i32> {
                             // the panic block; panic block goes
                             // to the end of the function.
                             let mut out: Vec<i32> = Vec::new();
+                            out.reserve(rows.len());
                             let mut r = 0;
                             while r < count {
                                 if r <= i || r > k {
@@ -2706,7 +2720,7 @@ pub fn opt_panic_layout(rows_in: &Vec<i32>) -> Vec<i32> {
 
 pub fn opt_cond_pure(rows: &Vec<i32>, i: i32) -> bool {
     let kind = ir_ins_kind(rows, i);
-    if kind == IR_CONST || kind == IR_FLOATCONST || kind == IR_COPY || kind == IR_UN || kind == IR_LOAD || kind == IR_LOADOFF || kind == IR_ADDROF || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_STRLEN || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT {
+    if kind == IR_CONST || kind == IR_FLOATCONST || kind == IR_COPY || kind == IR_UN || kind == IR_LOAD || kind == IR_LOADOFF || kind == IR_ADDROF || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_STRLEN || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_FLOATTOBITS32 || kind == IR_BITS32TOFLOAT {
         return true;
     }
     if kind == IR_BIN {
@@ -2759,6 +2773,7 @@ pub fn opt_rotate_loops(rows_in: &Vec<i32>, label_holder: &mut Vec<i32>) -> Vec<
                         let lcond = label_holder[0];
                         label_holder[0] = lcond + 1;
                         let mut out: Vec<i32> = Vec::new();
+                        out.reserve(rows.len());
                         let mut r = 0;
                         while r <= j {
                             opt_push_row(&mut out, &rows, r);
@@ -2822,12 +2837,14 @@ pub fn opt_layout_all(
     multi: &Vec<i32>,
 ) -> Vec<i32> {
     let mut new_ins: Vec<i32> = Vec::new();
+    new_ins.reserve(ins.len());
     let mut f = 0;
     while f < fn_names.len() {
         let base = f * IR_FN_STRIDE;
         let ins_start = fn_meta[base + 2];
         let ins_len = fn_meta[base + 3];
         let mut rows: Vec<i32> = Vec::new();
+        rows.reserve(ins_len * IR_INS_STRIDE);
         let mut r = 0;
         while r < ins_len {
             opt_push_row(&mut rows, ins, ins_start + r);
@@ -2864,6 +2881,7 @@ pub fn opt_optimise_all(
     multi: &Vec<i32>,
 ) -> Vec<i32> {
     let mut new_ins: Vec<i32> = Vec::new();
+    new_ins.reserve(ins.len());
     let mut f = 0;
     while f < fn_names.len() {
         let base = f * IR_FN_STRIDE;
@@ -2871,6 +2889,7 @@ pub fn opt_optimise_all(
         let ins_len = fn_meta[base + 3];
         let ntemps = fn_meta[base + 4];
         let mut rows: Vec<i32> = Vec::new();
+        rows.reserve(ins_len * IR_INS_STRIDE);
         let mut r = 0;
         while r < ins_len {
             opt_push_row(&mut rows, ins, ins_start + r);
@@ -2940,6 +2959,7 @@ pub fn ir_optimise(prog: &IrProgram) -> IrProgram {
     let mut round = 0;
     while round < 3 {
         let mut new_ins: Vec<i32> = Vec::new();
+        new_ins.reserve(ins.len());
         let mut changed_flags: Vec<i32> = opt_zeros(fn_names.len());
         let mut runs: Vec<i32> = Vec::new();
         let changed = opt_inline_round(

@@ -20,15 +20,24 @@ Compiler written in Rust first, then self-hosted in Ferra (stage-1 → 2 → 3).
 
 ## Verified state (2026-12-15)
 
+- **Faster code in the Ferra-written compiler (2026-12-31, branch
+  `win-gui`, not pushed):** new register allocator, value numbering,
+  live-range splitting, temporaries, AVX, packed `f32`, branch moves.
+  Simulator 589-649 ms, Rust compiler 596-660 ms. Also fixed in both:
+  `f().contains(x)` ran `f` twice. Linux `cargo test`: 596 unit + 87
+  integration tests pass (`e2e_net_tcp_echo` failed once with "cannot bind
+  address" while the suites ran side by side, and passed in 7 runs alone);
+  gates pass; stage-2 == stage-3 (5,153,608 bytes). Open: self-build 21.5 s
+  (was 17 s). `docs/self-hosting/PORT-V4.12.md`.
+
 - **AVX, packed `f32`, branch moves (2026-12-31, branch `win-gui`, not
-  pushed):** `docs/design/V4.12.md` §15, Rust compiler only. Linux
+  pushed):** `docs/design/V4.12.md` §15, first in the Rust compiler (ported since). Linux
   `cargo test`: 595 unit + 87 integration tests, 0 failed; gates 55, 5050,
   4000; stage-2 == stage-3 (4,299,400 bytes).
 
 - **Faster x86-64 code (2026-12-31, branch `win-gui`, not pushed):** new
   register allocator, value numbering, live-range splitting, larger inlining
-  limits, in the Rust compiler only (**port to the Ferra-written compiler is
-  open**). `docs/design/REGALLOC-V2.md`. Linux `cargo test`: 588 unit tests
+  limits, first in the Rust compiler (ported since, see above). `docs/design/REGALLOC-V2.md`. Linux `cargo test`: 588 unit tests
   and all integration suites pass; gates 55, 4 13 75, 5050, 4000;
   stage-2 == stage-3.
 

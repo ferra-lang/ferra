@@ -219,7 +219,7 @@ pub fn opt_map_uses(rows: &mut Vec<i32>, ich: &mut Vec<i32>, i: i32, from: &Vec<
     let mut d = false;
     let mut e = false;
     let mut list = false;
-    if k == IR_COPY || k == IR_LOAD || k == IR_LOADOFF || k == IR_VECLEN || k == IR_VECDATA || k == IR_STRLEN || k == IR_SLICELEN || k == IR_SLICEDATA || k == IR_ENUMTAG || k == IR_ENUMPAYLOAD || k == IR_STRFROM || k == IR_BOXNEW || k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || k == IR_LOADSIZED || k == IR_VOLATILELOAD {
+    if k == IR_COPY || k == IR_LOAD || k == IR_LOADOFF || k == IR_VECLEN || k == IR_VECDATA || k == IR_STRLEN || k == IR_SLICELEN || k == IR_SLICEDATA || k == IR_ENUMTAG || k == IR_ENUMPAYLOAD || k == IR_STRFROM || k == IR_BOXNEW || k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || k == IR_FLOATTOBITS32 || k == IR_BITS32TOFLOAT || k == IR_LOADSIZED || k == IR_VOLATILELOAD {
         a = true;
     } else if k == IR_BIN {
         b = true;
@@ -328,7 +328,7 @@ pub fn ra_pinned(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, f: i32, runs
         if k == IR_ADDROF || k == IR_INDEXADDR {
             buf.push(ir_ins_a(rows, i));
         }
-        if k == IR_SIMD || k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || (k == IR_UN && ir_ins_a(rows, i) == IR_UN_NEGFLOAT) || (k == IR_BIN && flow_is_float_bin(ir_ins_a(rows, i))) {
+        if k == IR_SIMD || k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || k == IR_FLOATTOBITS32 || k == IR_BITS32TOFLOAT || (k == IR_UN && ir_ins_a(rows, i) == IR_UN_NEGFLOAT) || (k == IR_BIN && flow_is_float_bin(ir_ins_a(rows, i))) {
             opt_defs(rows, i, &mut buf);
             opt_uses(rows, ich, i, &mut buf);
         }

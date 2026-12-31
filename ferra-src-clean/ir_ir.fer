@@ -551,6 +551,12 @@ pub const IR_DYNCALL: i32 = 51;
 // unused, 0). Unused operands are 0. Bounds for
 // extract/insert/load/store are checked in lowering.
 pub const IR_SIMD: i32 = 52;
+// Packed `f32` behind a raw pointer (a value is an f64 in its
+// slot): dest = the single-precision pattern of `a`, before a
+// 4-byte store; dest = the value of the pattern in `a`, after a
+// 4-byte load.
+pub const IR_FLOATTOBITS32: i32 = 53;
+pub const IR_BITS32TOFLOAT: i32 = 54;
 
 // ---------- IrFn meta ----------
 //
@@ -1801,6 +1807,12 @@ pub fn ir_instr_to_string(ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<Strin
     }
     if kind == IR_FLOATTOFLOAT {
         return format!("t{} = t{} as f32", dest, a);
+    }
+    if kind == IR_FLOATTOBITS32 {
+        return format!("t{} = f32_bits t{}", dest, a);
+    }
+    if kind == IR_BITS32TOFLOAT {
+        return format!("t{} = f32_from_bits t{}", dest, a);
     }
     if kind == IR_STRCONST {
         return format!("t{} = addr .Lstr{}", dest, a);

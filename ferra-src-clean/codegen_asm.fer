@@ -44,6 +44,8 @@ pub const ASMOP_CR: i32 = 1;
 pub const ASMOP_IMM: i32 = 2;
 pub const ASMOP_MEM: i32 = 3;
 pub const ASMOP_LABEL: i32 = 4;
+// `xmm0`..`xmm15` / `ymm0`..`ymm15` (AVX only): code, 1 for ymm.
+pub const ASMOP_VEC: i32 = 5;
 pub const ASMOP_STRIDE: i32 = 6;
 
 // ---------- operand accessors ----------
@@ -349,57 +351,34 @@ pub fn asm_scale_code(scale: i32) -> i32 {
 pub fn asm_mem_modrm(out: &mut Vec<i32>, regfield: i32, ops: &Vec<i32>, i: i32) {
     let base = asm_op_base(ops, i);
     let index = asm_op_index(ops, i);
-    let scale = asm_op_b(ops, i);
     let disp = asm_op_disp(ops, i);
-    let mut need_sib = 0;
-    if index >= 0 {
-        need_sib = 1;
-    }
-    if base == 4 || base == 12 {
-        need_sib = 1;
-    }
+    let mut mode = 2;
+    let mut base7 = base & 7;
     if base < 0 {
-        if need_sib == 1 {
-            asm_b(&mut *out, x86_modrm(0, regfield, 4));
-            let mut idx = 4;
-            if index >= 0 {
-                idx = index & 7;
-            }
-            asm_b(&mut *out, (asm_scale_code(scale) << 6) | (idx << 3) | 5);
-        } else {
-            asm_b(&mut *out, x86_modrm(0, regfield, 5));
-        }
-        asm_u32(&mut *out, disp);
-        return;
-    }
-    let base7 = base & 7;
-    if disp == 0 && base7 != 5 {
-        if need_sib == 1 {
-            asm_b(&mut *out, x86_modrm(0, regfield, 4));
-        } else {
-            asm_b(&mut *out, x86_modrm(0, regfield, base7));
-        }
+        mode = 0;
+        base7 = 5;
+    } else if disp == 0 && base7 != 5 {
+        mode = 0;
     } else if disp >= -128 && disp < 128 {
-        if need_sib == 1 {
-            asm_b(&mut *out, x86_modrm(1, regfield, 4));
-        } else {
-            asm_b(&mut *out, x86_modrm(1, regfield, base7));
-        }
-        asm_b(&mut *out, disp);
-    } else {
-        if need_sib == 1 {
-            asm_b(&mut *out, x86_modrm(2, regfield, 4));
-        } else {
-            asm_b(&mut *out, x86_modrm(2, regfield, base7));
-        }
-        asm_u32(&mut *out, disp);
+        mode = 1;
     }
-    if need_sib == 1 {
+    // Without a base, the short form would be RIP-relative.
+    if index >= 0 || base < 0 || base7 == 4 {
+        asm_b(&mut *out, x86_modrm(mode, regfield, 4));
         let mut idx = 4;
+        let mut scale = 0;
         if index >= 0 {
             idx = index & 7;
+            scale = asm_scale_code(asm_op_b(ops, i));
         }
-        asm_b(&mut *out, (asm_scale_code(scale) << 6) | (idx << 3) | base7);
+        asm_b(&mut *out, (scale << 6) | (idx << 3) | base7);
+    } else {
+        asm_b(&mut *out, x86_modrm(mode, regfield, base7));
+    }
+    if base < 0 || mode == 2 {
+        asm_u32(&mut *out, disp);
+    } else if mode == 1 {
+        asm_b(&mut *out, disp);
     }
 }
 
@@ -556,6 +535,18 @@ pub fn asm_parse_op(s: &str, ops: &mut Vec<i32>, err: &mut Vec<String>) -> i32 {
                     return 1;
                 }
             }
+        }
+    }
+    if lower.starts_with("xmm") || lower.starts_with("ymm") {
+        let n = ty_substr(&lower, 3, lower.len());
+        let mut out: Vec<i32> = Vec::new();
+        if asm_parse_dec(&n, &mut out) == 1 && out[0] >= 0 && out[0] < 16 {
+            let mut wide = 0;
+            if lower.starts_with("ymm") {
+                wide = 1;
+            }
+            asm_op_push(&mut *ops, ASMOP_VEC, out[0], wide, -1, -1, -1);
+            return 1;
         }
     }
     // Control registers.
@@ -1273,6 +1264,9 @@ pub fn asm_encode_line(out: &mut Vec<i32>, lnum: &mut Vec<i32>, loff: &mut Vec<i
         }
         err.push(format!("instruction '{}' needs a register or memory operand", m));
         return 0;
+    }
+    if m.starts_with("v") {
+        return asm_encode_avx(&mut *out, m, ops, &mut *err);
     }
     err.push(asm_whitelist_err(m));
     return 0;
@@ -2505,4 +2499,143 @@ pub fn codegen_emit_asm(code: &mut Vec<i32>, strs: &Vec<String>, ich: &Vec<i32>,
         wi += 1;
     }
     return 1;
+}
+
+// ---------- AVX ----------
+
+fn asm_vec_bad(m: &str, err: &mut Vec<String>) -> i32 {
+    err.push(format!("bad operands for instruction '{}' in asm!", m));
+    return 0;
+}
+
+// Whether operand `i` can be a source of the width `wide`.
+fn asm_vec_src(ops: &Vec<i32>, i: i32, wide: i32) -> bool {
+    let k = asm_op_kind(ops, i);
+    return k == ASMOP_MEM || (k == ASMOP_VEC && asm_op_b(ops, i) == wide);
+}
+
+// `VEX.vvvv.L.pp.map opcode modrm`, always the three-byte form;
+// operand `rm` is a vector register or memory. `vvvv` is 0 when
+// unused (encoded as 1111). Mirrors `vex` in `src/elf.rs`.
+fn asm_vex(out: &mut Vec<i32>, map: i32, pp: i32, opcode: i32, wide: i32, reg: i32, vvvv: i32, ops: &Vec<i32>, rm: i32) -> i32 {
+    let is_mem = asm_op_kind(ops, rm) == ASMOP_MEM;
+    let mut b0 = map;
+    if reg < 8 {
+        b0 = b0 | 128;
+    }
+    if !is_mem || asm_op_index(ops, rm) < 8 {
+        b0 = b0 | 64;
+    }
+    if (is_mem && asm_op_base(ops, rm) < 8) || (!is_mem && asm_op_a(ops, rm) < 8) {
+        b0 = b0 | 32;
+    }
+    asm_b(&mut *out, 196);
+    asm_b(&mut *out, b0);
+    asm_b(&mut *out, ((15 - vvvv) << 3) | (wide << 2) | pp);
+    asm_b(&mut *out, opcode);
+    if is_mem {
+        asm_mem_modrm(&mut *out, reg & 7, ops, rm);
+    } else {
+        asm_b(&mut *out, x86_modrm(3, reg & 7, asm_op_a(ops, rm) & 7));
+    }
+    return 1;
+}
+
+// AVX instructions, Intel operand order. Mirrors `encode_avx`.
+pub fn asm_encode_avx(out: &mut Vec<i32>, m: &str, ops: &Vec<i32>, err: &mut Vec<String>) -> i32 {
+    if m == "vzeroupper" {
+        if asm_check_nops(ops, 0, &mut *err) == 0 {
+            return 0;
+        }
+        asm_b(&mut *out, 197);
+        asm_b(&mut *out, 248);
+        asm_b(&mut *out, 119);
+        return 1;
+    }
+    if m == "vbroadcastss" {
+        if asm_check_nops(ops, 2, &mut *err) == 0 {
+            return 0;
+        }
+        if asm_op_kind(ops, 0) != ASMOP_VEC {
+            return asm_vec_bad(m, &mut *err);
+        }
+        if asm_require_mem(ops, 1, m, &mut *err) == 0 {
+            return 0;
+        }
+        return asm_vex(&mut *out, 2, 1, 24, asm_op_b(ops, 0), asm_op_a(ops, 0), 0, ops, 1);
+    }
+    // ps, pd, ss, sd select the prefix; the scalar forms use xmm.
+    let mut pp = -1;
+    if m.ends_with("ps") {
+        pp = 0;
+    } else if m.ends_with("pd") {
+        pp = 1;
+    } else if m.ends_with("ss") {
+        pp = 2;
+    } else if m.ends_with("sd") {
+        pp = 3;
+    }
+    if pp < 0 {
+        err.push(asm_whitelist_err(m));
+        return 0;
+    }
+    let stem = ty_substr(m, 0, m.len() - 2);
+    let scalar = pp >= 2;
+    if (stem == "vmovu" && !scalar) || (stem == "vmov" && scalar) {
+        if asm_check_nops(ops, 2, &mut *err) == 0 {
+            return 0;
+        }
+        let mut reg = 0;
+        let mut opcode = 16;
+        if asm_op_kind(ops, 0) == ASMOP_MEM {
+            reg = 1;
+            opcode = 17;
+        }
+        if asm_op_kind(ops, reg) != ASMOP_VEC || asm_op_kind(ops, 1 - reg) != ASMOP_MEM || (scalar && asm_op_b(ops, reg) == 1) {
+            return asm_vec_bad(m, &mut *err);
+        }
+        return asm_vex(&mut *out, 1, pp, opcode, asm_op_b(ops, reg), asm_op_a(ops, reg), 0, ops, 1 - reg);
+    }
+    // The packed square root has one source, the scalar one two.
+    if stem == "vsqrt" && !scalar {
+        if asm_check_nops(ops, 2, &mut *err) == 0 {
+            return 0;
+        }
+        if asm_op_kind(ops, 0) != ASMOP_VEC || !asm_vec_src(ops, 1, asm_op_b(ops, 0)) {
+            return asm_vec_bad(m, &mut *err);
+        }
+        return asm_vex(&mut *out, 1, pp, 81, asm_op_b(ops, 0), asm_op_a(ops, 0), 0, ops, 1);
+    }
+    let mut opcode = -1;
+    if stem == "vsqrt" {
+        opcode = 81;
+    } else if stem == "vand" && !scalar {
+        opcode = 84;
+    } else if stem == "vxor" && !scalar {
+        opcode = 87;
+    } else if stem == "vadd" {
+        opcode = 88;
+    } else if stem == "vmul" {
+        opcode = 89;
+    } else if stem == "vsub" {
+        opcode = 92;
+    } else if stem == "vmin" {
+        opcode = 93;
+    } else if stem == "vdiv" {
+        opcode = 94;
+    } else if stem == "vmax" {
+        opcode = 95;
+    }
+    if opcode < 0 {
+        err.push(asm_whitelist_err(m));
+        return 0;
+    }
+    if asm_check_nops(ops, 3, &mut *err) == 0 {
+        return 0;
+    }
+    let wide = asm_op_b(ops, 0);
+    if asm_op_kind(ops, 0) != ASMOP_VEC || asm_op_kind(ops, 1) != ASMOP_VEC || asm_op_b(ops, 1) != wide || (scalar && wide == 1) || !asm_vec_src(ops, 2, wide) {
+        return asm_vec_bad(m, &mut *err);
+    }
+    return asm_vex(&mut *out, 1, pp, opcode, wide, asm_op_a(ops, 0), asm_op_a(ops, 1), ops, 2);
 }

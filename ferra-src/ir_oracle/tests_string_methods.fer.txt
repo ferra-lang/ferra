@@ -183,6 +183,7 @@ fn main() -> ():
     t106 = len(t105)
     t107 = 0
     t108 = t106 == t107
+    drop[String] t105
     print[stdout] bool t108
     print[stdout] newline
     t109 = 0
@@ -438,6 +439,7 @@ fn main() -> ():
     jump L31
   L32:
   L27:
+    drop[String] t242
     t263 = t244
     t264 = len(t263)
     print[stdout] int t264
@@ -581,6 +583,7 @@ fn main() -> ():
     jump L45
   L46:
   L41:
+    drop[String] t323
     t344 = t325
     t345 = len(t344)
     print[stdout] int t345
@@ -640,6 +643,7 @@ fn main() -> ():
     jump L52
   L53:
   L48:
+    drop[String] t355
     t376 = t357
     t377 = len(t376)
     print[stdout] int t377
@@ -680,125 +684,124 @@ fn main() -> ():
     print[stdout] newline
     t400 = 0
     t401 = addr .Lstr15
-    t402 = addr .Lstr15
-    t403 = addr .Lstr16
-    t404 = call ferra_str_contains(t402, t403)
-    print[stdout] bool t404
+    t402 = addr .Lstr16
+    t403 = call ferra_str_contains(t401, t402)
+    print[stdout] bool t403
     print[stdout] newline
-    t405 = 0
-    t406 = addr .Lstr15
-    t407 = addr .Lstr17
-    t408 = call ferra_str_find(t406, t407)
-    print[stdout] int t408
+    t404 = 0
+    t405 = addr .Lstr15
+    t406 = addr .Lstr17
+    t407 = call ferra_str_find(t405, t406)
+    print[stdout] int t407
     print[stdout] newline
-    t409 = 0
-    t410 = addr .Lstr18
-    t411 = len(t410)
-    t412 = 0
-    t413 = t411
+    t408 = 0
+    t409 = addr .Lstr18
+    t410 = len(t409)
+    t411 = 0
+    t412 = t410
   L55:
-    t414 = t412 < t413
-    jump L56 if !t414
-    t415 = t410[t412] (byte)
-    t416 = 32
-    t417 = t415 == t416
-    t418 = 9
-    t419 = t415 >= t418
-    t420 = 13
-    t421 = t415 <= t420
-    t422 = t419 & t421
-    t423 = t417 | t422
-    jump L56 if !t423
-    t424 = 1
-    t425 = t412 + t424
-    t412 = t425
+    t413 = t411 < t412
+    jump L56 if !t413
+    t414 = t409[t411] (byte)
+    t415 = 32
+    t416 = t414 == t415
+    t417 = 9
+    t418 = t414 >= t417
+    t419 = 13
+    t420 = t414 <= t419
+    t421 = t418 & t420
+    t422 = t416 | t421
+    jump L56 if !t422
+    t423 = 1
+    t424 = t411 + t423
+    t411 = t424
     jump L55
   L56:
   L57:
-    t426 = t413 > t412
-    jump L58 if !t426
-    t427 = 1
-    t428 = t413 - t427
-    t429 = t410[t428] (byte)
-    t430 = 32
-    t431 = t429 == t430
-    t432 = 9
-    t433 = t429 >= t432
-    t434 = 13
-    t435 = t429 <= t434
-    t436 = t433 & t435
-    t437 = t431 | t436
-    jump L58 if !t437
-    t413 = t428
+    t425 = t412 > t411
+    jump L58 if !t425
+    t426 = 1
+    t427 = t412 - t426
+    t428 = t409[t427] (byte)
+    t429 = 32
+    t430 = t428 == t429
+    t431 = 9
+    t432 = t428 >= t431
+    t433 = 13
+    t434 = t428 <= t433
+    t435 = t432 & t434
+    t436 = t430 | t435
+    jump L58 if !t436
+    t412 = t427
     jump L57
   L58:
-    t438 = call ferra_str_slice(t410, t412, t413)
-    print[stdout] str t438
+    t437 = call ferra_str_slice(t409, t411, t412)
+    print[stdout] str t437
     print[stdout] newline
-    t439 = 0
-    t440 = addr .Lstr19
-    t441 = addr .Lstr20
-    t442 = Vec::new()
+    t438 = 0
+    t439 = addr .Lstr19
+    t440 = addr .Lstr20
+    t441 = Vec::new()
+    t442 = len(t439)
     t443 = len(t440)
-    t444 = len(t441)
-    t445 = 0
-    t446 = 1
-    t447 = t444 == t445
-    jump L59 if t447
+    t444 = 0
+    t445 = 1
+    t446 = t443 == t444
+    jump L59 if t446
+    t447 = 0
     t448 = 0
-    t449 = 0
   L61:
-    t450 = t449 + t444
-    t451 = t450 > t443
-    jump L62 if t451
-    t452 = call ferra_str_slice(t440, t449, t450)
-    t453 = t452 == (str) t441
-    drop[String] t452
-    jump L63 if !t453
-    t454 = call ferra_str_slice(t440, t448, t449)
-    t442.push(t454)
-    t448 = t450
-    t449 = t450
+    t449 = t448 + t443
+    t450 = t449 > t442
+    jump L62 if t450
+    t451 = call ferra_str_slice(t439, t448, t449)
+    t452 = t451 == (str) t440
+    drop[String] t451
+    jump L63 if !t452
+    t453 = call ferra_str_slice(t439, t447, t448)
+    t441.push(t453)
+    t447 = t449
+    t448 = t449
     jump L61
   L63:
-    t455 = t449 + t446
-    t449 = t455
+    t454 = t448 + t445
+    t448 = t454
     jump L61
   L62:
-    t456 = call ferra_str_slice(t440, t448, t443)
-    t442.push(t456)
+    t455 = call ferra_str_slice(t439, t447, t442)
+    t441.push(t455)
     jump L60
   L59:
-    t457 = 0
+    t456 = 0
   L64:
-    t458 = t457 < t443
-    jump L65 if !t458
-    t459 = t457 + t446
-    t460 = call ferra_str_slice(t440, t457, t459)
-    t442.push(t460)
-    t457 = t459
+    t457 = t456 < t442
+    jump L65 if !t457
+    t458 = t456 + t445
+    t459 = call ferra_str_slice(t439, t456, t458)
+    t441.push(t459)
+    t456 = t458
     jump L64
   L65:
   L60:
-    t461 = t442
-    t462 = len(t461)
-    print[stdout] int t462
+    t460 = t441
+    t461 = len(t460)
+    print[stdout] int t461
     print[stdout] newline
-    t463 = 0
-    t464 = 2
-    t465 = &t461[t464] (vec)
-    t466 = *t465
-    print[stdout] str t466
+    t462 = 0
+    t463 = 2
+    t464 = &t460[t463] (vec)
+    t465 = *t464
+    print[stdout] str t465
     print[stdout] newline
-    t467 = 0
+    t466 = 0
     print[stdout] str t276
     print[stdout] newline
-    t468 = 0
-    t469 = len(t276)
-    print[stdout] int t469
+    t467 = 0
+    t468 = len(t276)
+    print[stdout] int t468
     print[stdout] newline
-    t470 = 0
-    drop[Vec<String>] t461
+    t469 = 0
+    drop[Vec<String>] t460
     drop[Vec<String>] t376
     drop[Vec<String>] t344
     drop[Vec<String>] t297

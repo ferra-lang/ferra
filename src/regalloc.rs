@@ -1,6 +1,6 @@
 //! Priority-based register allocation for scalar temps, used by the
 //! direct ELF/PE emitter (`elf.rs`); design in docs/design/REGALLOC-V2.md.
-//! The Ferra-written compiler still has the older linear scan
+//! The Ferra-written compiler has the same allocator
 //! (`ferra-src-clean/codegen_regalloc.fer`, Linux target);
 //! `--emit-asm` and arm64 keep one stack slot per temp.
 //! `FERRA_NO_REGALLOC=1` turns it off (this compiler only).

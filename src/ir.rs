@@ -14314,8 +14314,27 @@ impl FnLower {
             // moved, so a reference base needs only a load first.
             // A non-map base (e.g. a `String` for `.contains()`)
             // falls through to the string methods below.
-            if matches!(name.as_str(), "insert" | "get" | "contains" | "remove") {
-                let (bt, bty) = self.lower_expr(base)?;
+            // The base is lowered once: a type known not to be a
+            // map skips this branch, and a base lowered here that
+            // turns out not to be a map is handed on in `lowered`.
+            // (Lowering it again would run `f()` twice in
+            // `f().contains(x)`.)
+            let mut lowered: Option<(Temp, IrTy)> = None;
+            let may_be_map =
+                matches!(name.as_str(), "insert" | "get" | "contains" | "remove")
+                    && match self.base_ir_ty(base)? {
+                        Some(IrTy::Map(_)) | None => true,
+                        Some(IrTy::Ptr(inner)) => {
+                            matches!(inner.as_ref(), IrTy::Map(_))
+                        }
+                        Some(_) => false,
+                    };
+            if may_be_map {
+                let (bt, bty) = if name == "contains" {
+                    self.lower_read(base)?
+                } else {
+                    self.lower_expr(base)?
+                };
                 let map_and_val: Option<(Temp, IrTy)> = match &bty {
                     IrTy::Map(v) => Some((bt, (**v).clone())),
                     IrTy::Ptr(inner) => match inner.as_ref() {
@@ -14380,6 +14399,7 @@ impl FnLower {
                 let removed = self.map_remove(map, kt, &val_ty);
                 return Ok((removed, IrTy::Bool));
                 }
+                lowered = Some((bt, bty));
             }
             // v4.10 stdlib batch (docs/design/V4.10.md): Vec
             // pop/insert/remove/swap_remove/truncate/clear/
@@ -14392,7 +14412,10 @@ impl FnLower {
                     | "truncate" | "clear" | "reserve" | "capacity"
                     | "push_byte" | "sort_by"
             ) {
-                let (bt, bty) = self.lower_expr(base)?;
+                let (bt, bty) = match lowered.take() {
+                    Some(b) => b,
+                    None => self.lower_expr(base)?,
+                };
                 let is_place = matches!(
                     base.as_ref(),
                     Expr::Ident(_)
@@ -14784,7 +14807,15 @@ impl FnLower {
                         args.len()
                     ));
                 }
-                let (bt, bty) = self.lower_str_base(base)?;
+                let (bt, bty) = match lowered.take() {
+                    Some((bt, IrTy::Ptr(inner)))
+                        if *inner == IrTy::String =>
+                    {
+                        (bt, IrTy::String)
+                    }
+                    Some(b) => b,
+                    None => self.lower_str_base(base)?,
+                };
                 return match bty {
                     IrTy::Str | IrTy::String => {
                         let (at, _) = self.lower_read(&args[0])?;

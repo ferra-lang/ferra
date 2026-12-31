@@ -319,7 +319,7 @@ pub fn gvn_key_of(g: &mut Gvn, rows: &Vec<i32>, i: i32) -> bool {
     } else if k == IR_UN {
         let x = gvn_get(&mut *g, ir_ins_b(rows, i));
         gvn_key(&mut *g, GVN_K_UN + a, x, 0, 0);
-    } else if k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || k == IR_VECDATA {
+    } else if k == IR_INTTOFLOAT || k == IR_FLOATTOINT || k == IR_FLOATTOFLOAT || k == IR_FLOATTOBITS32 || k == IR_BITS32TOFLOAT || k == IR_VECDATA {
         let x = gvn_get(&mut *g, a);
         gvn_key(&mut *g, GVN_K_CONV + k, x, 0, 0);
     } else if k == IR_ADDROF {

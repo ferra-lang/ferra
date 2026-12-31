@@ -1938,6 +1938,17 @@ pub fn codegen_emit_instr(feros: i32, code: &mut Vec<i32>, cg: &mut Vec<i32>, fp
         cg_store(&mut *code, &mut *cg, X86_RAX, dest);
         return;
     }
+    if kind == IR_FLOATTOBITS32 || kind == IR_BITS32TOFLOAT {
+        // cvtsd2ss / cvtss2sd %xmm0, %xmm0
+        x86_movsd_slot_to_xmm(&mut *code, 0, a);
+        let mut bs = vec![242, 15, 90, 192];
+        if kind == IR_BITS32TOFLOAT {
+            bs[0] = 243;
+        }
+        x86_raw(&mut *code, &bs);
+        x86_movsd_xmm_to_slot(&mut *code, 0, dest);
+        return;
+    }
     if kind == IR_FLOATTOFLOAT {
         // `as f32`: round to single precision, then widen back.
         x86_movsd_slot_to_xmm(&mut *code, 0, a);
@@ -2659,7 +2670,7 @@ pub fn codegen_emit_impl(prog: &IrProgram, feros: i32, heap_bytes: i32) -> Codeg
     let mut ri = 0;
     while ri < ir_ins_count(&ins) {
         let k = ir_ins_kind(&ins, ri);
-        if k < 0 || k > IR_SIMD {
+        if k < 0 || k > IR_BITS32TOFLOAT {
             let msg = format!("unsupported IR instruction kind {}", k);
             return codegen_result_err(msg, "".to_string(), 0, 1);
         }
@@ -2881,7 +2892,7 @@ pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i3
     let mut ri = 0;
     while ri < ir_ins_count(&ins) {
         let k = ir_ins_kind(&ins, ri);
-        if k < 0 || k > IR_SIMD {
+        if k < 0 || k > IR_BITS32TOFLOAT {
             let msg = format!("unsupported IR instruction kind {}", k);
             return codegen_result_err(msg, "".to_string(), 0, 1);
         }

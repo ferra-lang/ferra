@@ -49,6 +49,7 @@ fn main() -> ():
     t14 = addr .Lstr4
     t15 = String::from(t14)
     t16 = call ferra_str_concat(t13, t15)
+    drop[String] t15
     print[stdout] str t16
     print[stdout] newline
     t17 = 0
@@ -241,6 +242,7 @@ fn main() -> ():
     t133 = addr .Lstr0
     t134 = String::from(t133)
     t135 = t132 == (str) t134
+    drop[String] t134
     print[stdout] bool t135
     print[stdout] newline
     t136 = 0
@@ -248,6 +250,7 @@ fn main() -> ():
     t138 = String::from(t137)
     t139 = addr .Lstr0
     t140 = t138 == (str) t139
+    drop[String] t138
     print[stdout] bool t140
     print[stdout] newline
     t141 = 0
@@ -255,6 +258,7 @@ fn main() -> ():
     t143 = addr .Lstr0
     t144 = String::from(t143)
     t145 = t142 != (str) t144
+    drop[String] t144
     print[stdout] bool t145
     print[stdout] newline
     t146 = 0
@@ -262,6 +266,7 @@ fn main() -> ():
     t148 = String::from(t147)
     t149 = addr .Lstr2
     t150 = t148 != (str) t149
+    drop[String] t148
     print[stdout] bool t150
     print[stdout] newline
     t151 = 0

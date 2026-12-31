@@ -1099,8 +1099,8 @@ pub fn loader_module_first_seg(module: &str) -> String {
 //   * `lst`: a `children` index when it starts a non-empty
 //     list -> + `coff`.
 //   * `a`: a node index for Binary/Unary/Call/Index/Field/If/
-//     While/For/Match/Cast/Try/Range/Let/Return/ExprStmt/
-//     Assign/Ref/Array/Slice/Const/Impl/Fn(ret)/TraitMethod(ret)
+//     While/For/Match/Cast/Try/Await/Range/Let/Return/ExprStmt/
+//     Assign/Ref/RawPtr/FnType/Closure/Array/Slice/Const/Impl/Fn(ret)/TraitMethod(ret)
 //     -> + `n0` when >= 0.
 //   * `b`: a node index for Binary/Index/If(else)/Range/
 //     Cast(type)/Let(type)/Assign/Const(type) -> + `n0` when
@@ -1151,10 +1151,10 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
             || kind == AST_EXPR_INDEX || kind == AST_EXPR_FIELD || kind == AST_EXPR_IF
             || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR || kind == AST_EXPR_MATCH
             || kind == AST_EXPR_CAST || kind == AST_EXPR_TRY || kind == AST_EXPR_RANGE
-            || kind == AST_EXPR_RAW_ADDR || kind == AST_ASM_OPERAND
+            || kind == AST_EXPR_RAW_ADDR || kind == AST_EXPR_AWAIT || kind == AST_ASM_OPERAND
             || kind == AST_STMT_LET || kind == AST_STMT_LET_TUPLE || kind == AST_STMT_RETURN || kind == AST_STMT_EXPR
-            || kind == AST_STMT_ASSIGN || kind == AST_TYPE_REF || kind == AST_TYPE_ARRAY
-            || kind == AST_TYPE_SLICE || kind == AST_ITEM_CONST || kind == AST_ITEM_IMPL
+            || kind == AST_STMT_ASSIGN || kind == AST_TYPE_REF || kind == AST_TYPE_RAWPTR || kind == AST_TYPE_ARRAY
+            || kind == AST_TYPE_SLICE || kind == AST_TYPE_FN || kind == AST_EXPR_CLOSURE || kind == AST_ITEM_CONST || kind == AST_ITEM_IMPL
             || kind == AST_ITEM_FN || kind == AST_ITEM_TRAIT_METHOD {
             let a = nd[base + 4];
             if a >= 0 {
@@ -1164,7 +1164,8 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
         // `b`: node index.
         if kind == AST_EXPR_BINARY || kind == AST_EXPR_INDEX || kind == AST_EXPR_IF
             || kind == AST_EXPR_RANGE || kind == AST_EXPR_CAST || kind == AST_STMT_LET
-            || kind == AST_STMT_LET_TUPLE || kind == AST_STMT_ASSIGN || kind == AST_ITEM_CONST {
+            || kind == AST_STMT_LET_TUPLE || kind == AST_STMT_ASSIGN || kind == AST_ITEM_CONST
+            || kind == AST_EXPR_CLOSURE {
             let b = nd[base + 5];
             if b >= 0 {
                 nd[base + 5] = b + n0;
@@ -1222,7 +1223,7 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
             if kind == AST_EXPR_CALL || kind == AST_EXPR_ARRAY || kind == AST_EXPR_TUPLE
                 || kind == AST_EXPR_IF || kind == AST_EXPR_BLOCK || kind == AST_EXPR_UNSAFE_BLOCK || kind == AST_EXPR_LOOP
                 || kind == AST_EXPR_WHILE || kind == AST_EXPR_FOR || kind == AST_EXPR_MATCH || kind == AST_EXPR_ASM
-                || kind == AST_TYPE_NAMED || kind == AST_TYPE_TUPLE
+                || kind == AST_TYPE_NAMED || kind == AST_TYPE_TUPLE || kind == AST_TYPE_FN
                 || kind == AST_PAT_TUPLE || kind == AST_PAT_VARIANT
                 || kind == AST_ITEM_IMPL || kind == AST_ITEM_TRAIT {
                 // Every entry is a node index.
@@ -1231,6 +1232,16 @@ fn loader_remap(nd: &mut Vec<i32>, ch: &mut Vec<i32>, n0: i32, ncount: i32, soff
                     let old = ch[lst + k];
                     ch[lst + k] = old + n0;
                     k += 1;
+                }
+            } else if kind == AST_EXPR_CLOSURE {
+                // (name strs, type node or -1, mutable) triples.
+                let mut k = 0;
+                while k < llen * 3 {
+                    ch[lst + k] += soff;
+                    if ch[lst + k + 1] >= 0 {
+                        ch[lst + k + 1] += n0;
+                    }
+                    k += 3;
                 }
             } else if kind == AST_STMT_LET_TUPLE {
                 // `let (a, b) = ...` — every entry is a strs

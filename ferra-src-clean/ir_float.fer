@@ -482,3 +482,42 @@ pub fn ir_parse_float_bits(text: &str) -> i32 {
     }
     return fbits_from_e_neg(&dlimbs, e, d);
 }
+
+// The f64 with the bit pattern `bits`, and back: a constant is
+// computed on its bits, which fit any integer slot.
+fn fbits_value(bits: i32) -> f64 {
+    let slot = bits;
+    unsafe {
+        return ((&raw const slot) as i64 as *const f64).read();
+    }
+}
+
+fn fbits_of(x: f64) -> i32 {
+    let slot = x;
+    let mut bits = 0;
+    unsafe {
+        let p = (&raw const slot) as i64 as *const u16;
+        let mut i = 4;
+        while i > 0 {
+            i -= 1;
+            bits = (bits << 16) | (p.add(i as usize).read() as i32);
+        }
+    }
+    return bits;
+}
+
+// `a op b` on two bit patterns; `op` is 0 `+`, 1 `-`, 2 `*`, 3 `/`.
+pub fn ir_float_bits_op(op: i32, a: i32, b: i32) -> i32 {
+    let x = fbits_value(a);
+    let y = fbits_value(b);
+    if op == 0 {
+        return fbits_of(x + y);
+    }
+    if op == 1 {
+        return fbits_of(x - y);
+    }
+    if op == 2 {
+        return fbits_of(x * y);
+    }
+    return fbits_of(x / y);
+}

@@ -2,9 +2,10 @@
 
 Status: implemented in the Rust compiler (`src/regalloc.rs`, `src/gvn.rs`,
 `src/webs.rs`, `src/opt.rs`, `src/elf.rs`), for the direct x86-64 emitter on
-Linux and Windows. **Not yet ported** to the Ferra-written compiler, which
-keeps the linear scan of v4.12.2; `--emit-asm` and arm64 keep one stack slot
-per temp.
+Linux and Windows, and in the Ferra-written compiler
+(`ferra-src-clean/codegen_regalloc.fer`, `ir_gvn.fer`, `ir_webs.fer`,
+`ir_flow.fer`, `ir_opt.fer`), which targets Linux. `--emit-asm` and arm64
+keep one stack slot per temp.
 
 ## Why
 

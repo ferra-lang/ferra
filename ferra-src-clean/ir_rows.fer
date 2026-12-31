@@ -135,6 +135,21 @@ pub fn opt_push_row(out: &mut Vec<i32>, rows: &Vec<i32>, i: i32) {
     }
 }
 
+// Move row `from` down to row `to` (`to <= from`): with a
+// closing `truncate`, rows are dropped without a second Vec.
+pub fn opt_keep_row(rows: &mut Vec<i32>, from: i32, to: i32) {
+    if from == to {
+        return;
+    }
+    let src = from * IR_INS_STRIDE;
+    let dst = to * IR_INS_STRIDE;
+    let mut k = 0;
+    while k < IR_INS_STRIDE {
+        rows[dst + k] = rows[src + k];
+        k += 1;
+    }
+}
+
 pub fn opt_contains(v: &Vec<i32>, x: i32) -> bool {
     let mut i = 0;
     while i < v.len() {
@@ -209,7 +224,7 @@ pub fn opt_uses(rows: &Vec<i32>, ich: &Vec<i32>, i: i32, out: &mut Vec<i32>) {
     let d = ir_ins_d(rows, i);
     let lst = ir_ins_lst(rows, i);
     let llen = ir_ins_llen(rows, i);
-    if kind == IR_COPY || kind == IR_STRFROM || kind == IR_BOXNEW || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_ADDROF || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT {
+    if kind == IR_COPY || kind == IR_STRFROM || kind == IR_BOXNEW || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD || kind == IR_ADDROF || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_FLOATTOBITS32 || kind == IR_BITS32TOFLOAT {
         out.push(a);
         return;
     }
@@ -382,7 +397,7 @@ pub fn opt_is_pure(rows: &Vec<i32>, i: i32) -> bool {
         }
         return true;
     }
-    if kind == IR_CONST || kind == IR_FLOATCONST || kind == IR_STRCONST || kind == IR_COPY || kind == IR_UN || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_LOAD || kind == IR_LOADOFF || kind == IR_LOADSIZED || kind == IR_ADDROF || kind == IR_FNADDR || kind == IR_VTABLEADDR || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD {
+    if kind == IR_CONST || kind == IR_FLOATCONST || kind == IR_STRCONST || kind == IR_COPY || kind == IR_UN || kind == IR_INTTOFLOAT || kind == IR_FLOATTOINT || kind == IR_FLOATTOFLOAT || kind == IR_FLOATTOBITS32 || kind == IR_BITS32TOFLOAT || kind == IR_LOAD || kind == IR_LOADOFF || kind == IR_LOADSIZED || kind == IR_ADDROF || kind == IR_FNADDR || kind == IR_VTABLEADDR || kind == IR_STRLEN || kind == IR_VECLEN || kind == IR_VECDATA || kind == IR_SLICELEN || kind == IR_SLICEDATA || kind == IR_ENUMTAG || kind == IR_ENUMPAYLOAD {
         return true;
     }
     return false;

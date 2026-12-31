@@ -4364,30 +4364,27 @@ fn bc_flow_open(bc: &Vec<i32>, vars: &Vec<i32>, id: i32) -> bool {
     return vars[id * BC_VAR_STRIDE + BC_VAR_DEPTH] <= bc[BC_DEPTH];
 }
 
-// Add what the state at `from[at..at + len]` knows to `into`
-// (`moves_only`: only which variables it moved). Variables whose
+// Add what the state at `from[at..at + len]` knows to `into`. Variables whose
 // scope is closed are left out. Returns whether `into` learned
 // something that outlives a statement.
-fn bc_unite_flow(bc: &Vec<i32>, vars: &Vec<i32>, origins: &mut Vec<i32>, paths: &Vec<i32>, into: &mut Vec<i32>, from: &Vec<i32>, at: i32, len: i32, moves_only: bool) -> bool {
+fn bc_unite_flow(bc: &Vec<i32>, vars: &Vec<i32>, origins: &mut Vec<i32>, paths: &Vec<i32>, into: &mut Vec<i32>, from: &Vec<i32>, at: i32, len: i32) -> bool {
     let mut grew = false;
-    if !moves_only {
-        let start = 1 + into[0] * BC_FLOW_STRIDE;
-        let mut l = at + 1 + from[at] * BC_FLOW_STRIDE;
-        while l + BC_LOAN_STRIDE <= at + len {
-            let bkind = from[l + BC_LOAN_BKIND];
-            let open = bc_flow_open(bc, vars, from[l + BC_LOAN_ROOT]) && (bkind != BC_BORROWER_VAR || bc_flow_open(bc, vars, from[l + BC_LOAN_BVAR]));
-            if open && !bc_loan_in(paths, &*into, start, into.len(), from, l) {
-                if bkind != BC_BORROWER_TRANSIENT {
-                    grew = true;
-                }
-                let mut s = 0;
-                while s < BC_LOAN_STRIDE {
-                    into.push(from[l + s]);
-                    s += 1;
-                }
+    let start = 1 + into[0] * BC_FLOW_STRIDE;
+    let mut l = at + 1 + from[at] * BC_FLOW_STRIDE;
+    while l + BC_LOAN_STRIDE <= at + len {
+        let bkind = from[l + BC_LOAN_BKIND];
+        let open = bc_flow_open(bc, vars, from[l + BC_LOAN_ROOT]) && (bkind != BC_BORROWER_VAR || bc_flow_open(bc, vars, from[l + BC_LOAN_BVAR]));
+        if open && !bc_loan_in(paths, &*into, start, into.len(), from, l) {
+            if bkind != BC_BORROWER_TRANSIENT {
+                grew = true;
             }
-            l += BC_LOAN_STRIDE;
+            let mut s = 0;
+            while s < BC_LOAN_STRIDE {
+                into.push(from[l + s]);
+                s += 1;
+            }
         }
+        l += BC_LOAN_STRIDE;
     }
     let mut id = 0;
     while id < into[0] && id < from[at] {
@@ -4404,7 +4401,7 @@ fn bc_unite_flow(bc: &Vec<i32>, vars: &Vec<i32>, origins: &mut Vec<i32>, paths: 
             into[d] = 1;
             into[d + 1] = from[s + 1];
         }
-        if moves_only || from[s + 3] == 0 || (from[s + 2] == into[d + 2] && from[s + 3] == into[d + 3]) {
+        if from[s + 3] == 0 || (from[s + 2] == into[d + 2] && from[s + 3] == into[d + 3]) {
             continue;
         }
         if into[d + 3] == 0 {
@@ -4453,8 +4450,8 @@ fn bc_unite_origins(origins: &mut Vec<i32>, paths: &Vec<i32>, into: &mut Vec<i32
 
 // Go on after an `if` or `match`: `outs` holds how each branch
 // ended (`bc_flow_push`, tagged 1 when it left by `return`, `break`
-// or `continue`). A branch that left brings no borrows along, but
-// what it moved still counts as moved. A variable moved before and
+// or `continue`). A branch that left adds nothing, not even its
+// moves, unless every branch left. A variable moved before and
 // assigned again in every branch is live again.
 fn bc_join_flow(bc: &mut Vec<i32>, vars: &mut Vec<i32>, loans: &mut Vec<i32>, origins: &mut Vec<i32>, paths: &Vec<i32>, before: &Vec<i32>, outs: &Vec<i32>) {
     let mut all_left = 1;
@@ -4468,8 +4465,9 @@ fn bc_join_flow(bc: &mut Vec<i32>, vars: &mut Vec<i32>, loans: &mut Vec<i32>, or
     let mut joined = bc_flow_vars(before);
     let mut j = 0;
     while j < outs.len() {
-        let moves_only = outs[j] == 1 && all_left == 0;
-        let _grew = bc_unite_flow(&*bc, &*vars, &mut *origins, paths, &mut joined, outs, j + 2, outs[j + 1], moves_only);
+        if outs[j] == 0 || all_left == 1 {
+            let _grew = bc_unite_flow(&*bc, &*vars, &mut *origins, paths, &mut joined, outs, j + 2, outs[j + 1]);
+        }
         j += 2 + outs[j + 1];
     }
     bc_set_flow_state(&mut *bc, &mut *vars, &mut *loans, &joined);
@@ -4549,14 +4547,14 @@ fn bc_check_loop_body(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &m
         if bc[BC_DIVERGED] == 0 {
             let mut end = bc_flow_state(&*bc, &*vars, &*loans);
             bc_forgive_slices(info, &*vars, &head, &mut end, 0, &mut slice_moves);
-            grew = bc_unite_flow(&*bc, &*vars, &mut *origins, &*paths, &mut next, &end, 0, end.len(), false);
+            grew = bc_unite_flow(&*bc, &*vars, &mut *origins, &*paths, &mut next, &end, 0, end.len());
         }
         let mut breaks = 0;
         let mut x = exits;
         while x < loopused.len() {
             if loopused[x] == 1 {
                 bc_forgive_slices(info, &*vars, &head, &mut *loopused, x + 2, &mut slice_moves);
-                if bc_unite_flow(&*bc, &*vars, &mut *origins, &*paths, &mut next, &*loopused, x + 2, loopused[x + 1], false) {
+                if bc_unite_flow(&*bc, &*vars, &mut *origins, &*paths, &mut next, &*loopused, x + 2, loopused[x + 1]) {
                     grew = true;
                 }
             } else {
@@ -4580,7 +4578,7 @@ fn bc_check_loop_body(p: &Program, info: &ProgramInfo, bc: &mut Vec<i32>, em: &m
             let mut y = exits;
             while y < loopused.len() {
                 if loopused[y] == 0 {
-                    let _grew = bc_unite_flow(&*bc, &*vars, &mut *origins, &*paths, &mut next, &*loopused, y + 2, loopused[y + 1], false);
+                    let _grew = bc_unite_flow(&*bc, &*vars, &mut *origins, &*paths, &mut next, &*loopused, y + 2, loopused[y + 1]);
                 }
                 y += 2 + loopused[y + 1];
             }

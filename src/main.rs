@@ -6137,6 +6137,14 @@ mod tests {
     }
 
     #[test]
+    fn e2e_base_once() {
+        let (stdout, stderr, code) =
+            build_and_run_fixture("tests/base_once.fer");
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert_eq!(stdout, "true 1\n2 2\ntable\ntrue 2\n8 3\n");
+    }
+
+    #[test]
     fn e2e_avx_float32() {
         for emit_asm in [false, true] {
             let mut flags = Flags::default();

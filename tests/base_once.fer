@@ -1,0 +1,51 @@
+// The value before `.contains()`, `.remove()` and `.get()` is worked
+// out exactly once, also when it is a call
+// with a side effect. The number at
+// the end of a line counts the calls so far.
+struct S {
+    v: i32,
+}
+
+impl S {
+    fn get(&self, i: i32) -> i32 {
+        return self.v + i;
+    }
+}
+
+fn text(n: &mut i32) -> String {
+    *n = *n + 1;
+    return format!("abc{}", *n);
+}
+
+fn list(n: &mut i32) -> Vec<i32> {
+    *n = *n + 1;
+    let mut v: Vec<i32> = Vec::new();
+    v.push(*n);
+    v.push(7);
+    return v;
+}
+
+fn table(k: i32) -> HashMap<String, i32> {
+    println!("table");
+    let mut m: HashMap<String, i32> = HashMap::new();
+    m.insert(String::from("k"), k);
+    return m;
+}
+
+fn mk(n: &mut i32) -> S {
+    let q = *n;
+    *n = *n + 1;
+    return S { v: q + 1 };
+}
+
+fn main() {
+    let mut n = 0;
+    let a = text(&mut n).contains("abc1");
+    println!("{} {}", a, n);
+    let b = list(&mut n).remove(0);
+    println!("{} {}", b, n);
+    let c = table(3).contains("k");
+    println!("{} {}", c, n);
+    let d = mk(&mut n).get(5);
+    println!("{} {}", d, n);
+}

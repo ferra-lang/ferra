@@ -80,3 +80,32 @@ point, drop flags, the `try_clone` fix. Measured on Linux:
   checksum; Rust compiler 1124 and 1123).
 
 On Windows, the unit tests that passed for the baseline still pass.
+
+## Faster code and language additions (2026-12-31)
+
+`docs/design/REGALLOC-V2.md` and `docs/design/V4.12.md` §14 and §15 are now
+in `ferra-src-clean`. Measured on Linux, in a container:
+
+- stage-2 == stage-3 byte-identical, 5,153,608 bytes.
+- All 16 driver suites pass; `test_ir` 22 passed, 1 documented difference
+  (the reference listings of `string_build` and `string_methods` were
+  regenerated from the Rust compiler); `check_codegen_outputs.sh`:
+  16 matched, 0 mismatched.
+- `tests/` and `examples/` built by both compilers: 147 programs behave
+  the same, 37 are rejected by both, no differences.
+- Card simulator, 10,000 games, five runs each, same checksum: 589-649 ms;
+  built by the Rust compiler 596-660 ms. Before this port: 1035-1063 ms.
+- The compiler builds itself in 21.5 s (17 s before the port): it does more
+  optimisation work. About a third of that is system time, from mapping and
+  unmapping every block over 4096 bytes.
+
+A bug found on the way: the module loader did not renumber raw pointer types,
+function types, closures and `.await` of files other than the first, so these
+got wrong types in a program of several files. Fixed in `modules_loader.fer`.
+
+Still open in the Ferra-written compiler:
+
+- A struct that contains itself by value (`next: Option<Box<Node>>`) crashes
+  the compiler; the Rust compiler prints an error.
+- `append_bytes(p, &*v)` with `v: &Vec<u8>` is rejected; the Rust compiler
+  accepts it.
