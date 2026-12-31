@@ -578,6 +578,9 @@ pub fn codegen_build_rodata_freestanding(strs: &Vec<String>, rodata: &mut Vec<i3
 
 // Register holding `t` in the current function, or -1.
 pub fn cg_reg_of(cg: &Vec<i32>, t: i32) -> i32 {
+    if cg[CG_HIDE] == 1 {
+        return -1;
+    }
     return cg[CG_HDR + t];
 }
 
@@ -676,8 +679,124 @@ pub fn cg_op_reg_temp(code: &mut Vec<i32>, cg: &Vec<i32>, op1: i32, op2: i32, re
     }
 }
 
+// `t` lives in its slot and no register is known to hold it
+// too.
+pub fn cg_only_in_slot(code: &Vec<i32>, cg: &Vec<i32>, t: i32) -> bool {
+    if cg_has_imm(cg, t) || cg_reg_of(cg, t) >= 0 {
+        return false;
+    }
+    return cg[CG_LS_POS] != code.len() || cg[CG_LS_TEMP] != t;
+}
+
+// `op $imm, <slot of t>` (group 1, see `x86_imm_reg`).
+pub fn cg_imm_slot(code: &mut Vec<i32>, ext: i32, t: i32, imm: i32) {
+    if imm >= -128 && imm < 128 {
+        x86_mem_rbp(&mut *code, 131, -1, ext, x86_slot_disp(t));
+        x86_b(&mut *code, imm);
+    } else {
+        x86_mem_rbp(&mut *code, 129, -1, ext, x86_slot_disp(t));
+        x86_u32(&mut *code, imm);
+    }
+}
+
+// Keep the home slot of `t` up to date (`CG_HOME`).
+pub fn cg_store_home(code: &mut Vec<i32>, cg: &Vec<i32>, t: i32) {
+    if t >= 0 && cg[CG_HDR + 3 * cg[CG_N] + t] == CG_HOME {
+        let r = cg_reg_of(cg, t);
+        if r >= 0 {
+            x86_mov_reg_to_slot(&mut *code, r, t);
+        }
+    }
+}
+
+// Do all register moves `from[k]` -> `to[k]` at once; clobbers
+// rax when some registers trade places.
+pub fn cg_move_regs(code: &mut Vec<i32>, from: &mut Vec<i32>, to: &mut Vec<i32>) {
+    let mut n = from.len();
+    let mut k = 0;
+    while k < n {
+        if from[k] == to[k] {
+            n -= 1;
+            from[k] = from[n];
+            to[k] = to[n];
+        } else {
+            k += 1;
+        }
+    }
+    while n > 0 {
+        // A move whose target no other move still reads.
+        let mut free = -1;
+        k = 0;
+        while k < n && free < 0 {
+            let mut read = false;
+            let mut m = 0;
+            while m < n {
+                if from[m] == to[k] {
+                    read = true;
+                }
+                m += 1;
+            }
+            if !read {
+                free = k;
+            }
+            k += 1;
+        }
+        if free >= 0 {
+            x86_rr(&mut *code, 137, -1, from[free], to[free]);
+            n -= 1;
+            from[free] = from[n];
+            to[free] = to[n];
+        } else {
+            let r = from[0];
+            x86_rr(&mut *code, 137, -1, r, X86_RAX);
+            k = 0;
+            while k < n {
+                if from[k] == r {
+                    from[k] = X86_RAX;
+                }
+                k += 1;
+            }
+        }
+    }
+}
+
+// First six arguments into their registers: the ones that come
+// from registers together, then constants and slots.
+pub fn cg_place_args(code: &mut Vec<i32>, cg: &mut Vec<i32>, args: &Vec<i32>) {
+    let mut from: Vec<i32> = Vec::new();
+    let mut to: Vec<i32> = Vec::new();
+    let mut j = 0;
+    while j < args.len() && j < 6 {
+        let r = cg_reg_of(&*cg, args[j]);
+        if r >= 0 {
+            from.push(r);
+            to.push(codegen_arg_reg(j));
+        }
+        j += 1;
+    }
+    cg_move_regs(&mut *code, &mut from, &mut to);
+    j = 0;
+    while j < args.len() && j < 6 {
+        if cg_reg_of(&*cg, args[j]) < 0 {
+            cg_load(&mut *code, &mut *cg, args[j], codegen_arg_reg(j));
+        }
+        j += 1;
+    }
+}
+
 // `cmp <rhs>, <lhs>` for a signed or equality test.
 pub fn cg_cmp_temps(code: &mut Vec<i32>, cg: &mut Vec<i32>, lhs: i32, rhs: i32) {
+    if cg_only_in_slot(&*code, &*cg, lhs) {
+        if cg_has_imm(&*cg, rhs) {
+            cg_imm_slot(&mut *code, 7, lhs, cg_imm(&*cg, rhs));
+            return;
+        }
+        let r = cg_reg_of(&*cg, rhs);
+        if r >= 0 {
+            x86_mem_rbp(&mut *code, 57, -1, r, x86_slot_disp(lhs));
+            return;
+        }
+    }
     let l = cg_use_reg(&mut *code, &mut *cg, lhs, X86_RAX);
     if cg_has_imm(&*cg, rhs) && cg_imm(&*cg, rhs) == 0 {
         x86_rr(&mut *code, 133, -1, l, l);
@@ -687,14 +806,14 @@ pub fn cg_cmp_temps(code: &mut Vec<i32>, cg: &mut Vec<i32>, lhs: i32, rhs: i32) 
 }
 
 // `mov <src>, disp(%base)`, a constant stored directly;
-// clobbers rcx when `src` lives in its slot.
+// clobbers rdx when `src` lives in its slot.
 pub fn cg_store_temp(code: &mut Vec<i32>, cg: &mut Vec<i32>, src: i32, base: i32, disp: i32) {
     if cg_has_imm(&*cg, src) {
         x86_mem_base(&mut *code, 199, -1, 0, base, disp);
         x86_u32(&mut *code, cg_imm(&*cg, src));
         return;
     }
-    let s = cg_use_reg(&mut *code, &mut *cg, src, X86_RCX);
+    let s = cg_use_reg(&mut *code, &mut *cg, src, X86_RDX);
     x86_mem_base(&mut *code, 137, -1, s, base, disp);
 }
 
@@ -774,12 +893,13 @@ pub fn cg_index_access(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>
     if ir_ins_kind(ins, row) == IR_SLICEINDEXADDR {
         slice = 1;
     }
-    let at = cg_index_operand(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *cg, ir_ins_a(ins, row), ir_ins_b(ins, row), slice);
+    let mut at = cg_index_operand(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *cg, ir_ins_a(ins, row), ir_ins_b(ins, row), slice);
     if ir_ins_kind(ins, row + 1) == IR_LOAD {
         let dest = ir_ins_dest(ins, row + 1);
         let d = cg_def_reg(&*cg, dest, X86_RAX);
         cg_mem_elem(&mut *code, 139, d, &at);
         cg_def_done(&mut *code, &mut *cg, dest, d);
+        cg_store_home(&mut *code, &*cg, dest);
         return;
     }
     let src = ir_ins_b(ins, row + 1);
@@ -788,7 +908,14 @@ pub fn cg_index_access(code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>
         x86_u32(&mut *code, cg_imm(&*cg, src));
         return;
     }
-    let s = cg_use_reg(&mut *code, &mut *cg, src, X86_RCX);
+    if cg_reg_of(&*cg, src) < 0 && at[1] == X86_RDX {
+        // rdx is needed for the value.
+        cg_mem_elem(&mut *code, 141, X86_RAX, &at);
+        at[0] = X86_RAX;
+        at[1] = -1;
+        at[2] = 0;
+    }
+    let s = cg_use_reg(&mut *code, &mut *cg, src, X86_RDX);
     cg_mem_elem(&mut *code, 137, s, &at);
 }
 
@@ -817,11 +944,7 @@ pub fn codegen_emit_call(code: &mut Vec<i32>, cg: &mut Vec<i32>, fp: &mut Vec<i3
         cg_load(&mut *code, &mut *cg, args[i], X86_RAX);
         x86_push_reg(&mut *code, X86_RAX);
     }
-    let mut j = 0;
-    while j < args.len() && j < 6 {
-        cg_load(&mut *code, &mut *cg, args[j], codegen_arg_reg(j));
-        j += 1;
-    }
+    cg_place_args(&mut *code, &mut *cg, args);
     x86_call_sym(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, name);
     let cleanup = n_stack * 8 + pad;
     if cleanup > 0 {
@@ -862,11 +985,7 @@ pub fn codegen_emit_dyn_call(code: &mut Vec<i32>, cg: &mut Vec<i32>, fp: &mut Ve
         cg_load(&mut *code, &mut *cg, args[i], X86_RAX);
         x86_push_reg(&mut *code, X86_RAX);
     }
-    let mut j = 0;
-    while j < args.len() && j < 6 {
-        cg_load(&mut *code, &mut *cg, args[j], codegen_arg_reg(j));
-        j += 1;
-    }
+    cg_place_args(&mut *code, &mut *cg, args);
     cg_load(&mut *code, &mut *cg, fn_ptr, X86_RAX);
     let bs = vec![255, 208];
     x86_raw(&mut *code, &bs);
@@ -978,6 +1097,19 @@ pub fn codegen_emit_bin(code: &mut Vec<i32>, cg: &mut Vec<i32>, fp: &mut Vec<i32
                 r = lhs;
             }
         }
+        // slot = slot op x: straight on the slot.
+        if dest == l && op != IR_BIN_MUL && cg_only_in_slot(&*code, &*cg, dest) {
+            // Group-1 extension of the operation; its
+            // `op reg, r/m` opcode is 8 * ext + 1.
+            let ext = op1 / 8;
+            if cg_has_imm(&*cg, r) {
+                cg_imm_slot(&mut *code, ext, dest, cg_imm(&*cg, r));
+            } else {
+                let x = cg_use_reg(&mut *code, &mut *cg, r, X86_RAX);
+                x86_mem_rbp(&mut *code, 8 * ext + 1, -1, x, x86_slot_disp(dest));
+            }
+            return;
+        }
         // reg +/- constant into another register: lea.
         let lr = cg_reg_of(&*cg, l);
         if (op == IR_BIN_ADD || op == IR_BIN_SUB) && lr >= 0 && cg_has_imm(&*cg, r) {
@@ -991,6 +1123,52 @@ pub fn codegen_emit_bin(code: &mut Vec<i32>, cg: &mut Vec<i32>, fp: &mut Vec<i32
                 cg_def_done(&mut *code, &mut *cg, dest, d);
                 return;
             }
+        }
+        // Multiply by a constant: shift, or lea for 3, 5, 9.
+        if op == IR_BIN_MUL && cg_has_imm(&*cg, r) {
+            let v = cg_imm(&*cg, r);
+            let d = cg_def_reg(&*cg, dest, X86_RAX);
+            if v > 1 && (v & (v - 1)) == 0 {
+                let mut k = 0;
+                while (1 << k) < v {
+                    k += 1;
+                }
+                cg_load(&mut *code, &mut *cg, l, d);
+                x86_shift_imm8(&mut *code, 4, d, k);
+                cg_def_done(&mut *code, &mut *cg, dest, d);
+                return;
+            }
+            if v == 3 || v == 5 || v == 9 {
+                let x = cg_use_reg(&mut *code, &mut *cg, l, X86_RAX);
+                // Scale 2, 4 or 8.
+                let mut scale = 1;
+                if v == 5 {
+                    scale = 2;
+                }
+                if v == 9 {
+                    scale = 3;
+                }
+                x86_mem_sib(&mut *code, 141, -1, d, x, x, scale, 0);
+                cg_def_done(&mut *code, &mut *cg, dest, d);
+                return;
+            }
+            if !cg_has_imm(&*cg, l) {
+                // imul $v, <l>, %d
+                if lr >= 0 {
+                    x86_rr(&mut *code, 105, -1, d, lr);
+                } else {
+                    x86_mem_rbp(&mut *code, 105, -1, d, x86_slot_disp(l));
+                }
+                x86_u32(&mut *code, v);
+                cg_def_done(&mut *code, &mut *cg, dest, d);
+                return;
+            }
+        }
+        // reg + reg into a third register: lea.
+        let rr = cg_reg_of(&*cg, r);
+        if op == IR_BIN_ADD && dr >= 0 && lr >= 0 && rr >= 0 && dr != lr && dr != rr {
+            x86_mem_sib(&mut *code, 141, -1, dr, lr, rr, 0, 0);
+            return;
         }
         // Compute straight into dest's register unless the
         // right operand lives there.
@@ -1726,7 +1904,14 @@ pub fn codegen_emit_instr(feros: i32, code: &mut Vec<i32>, cg: &mut Vec<i32>, fp
     let c = ir_ins_c(ins, row);
     let d = ir_ins_d(ins, row);
     if kind == IR_CONST {
-        if !cg_has_imm(&*cg, dest) {
+        if cg_has_imm(&*cg, dest) {
+            return;
+        }
+        if cg_reg_of(&*cg, dest) < 0 && a <= 2147483647 && a >= -2147483647 - 1 {
+            // movq $a, slot
+            x86_mem_rbp(&mut *code, 199, -1, 0, x86_slot_disp(dest));
+            x86_u32(&mut *code, a);
+        } else {
             let r = cg_def_reg(&*cg, dest, X86_RAX);
             x86_mov_const(&mut *code, r, a);
             cg_def_done(&mut *code, &mut *cg, dest, r);
@@ -1808,15 +1993,16 @@ pub fn codegen_emit_instr(feros: i32, code: &mut Vec<i32>, cg: &mut Vec<i32>, fp
             x86_movsd_xmm_to_slot(&mut *code, 0, dest);
             return;
         }
-        cg_load(&mut *code, &mut *cg, b, X86_RAX);
+        let r = cg_def_reg(&*cg, dest, X86_RAX);
+        cg_load(&mut *code, &mut *cg, b, r);
         if a == IR_UN_NEG {
-            x86_reg_op(&mut *code, 247, -1, 3, X86_RAX);
+            x86_reg_op(&mut *code, 247, -1, 3, r);
         } else if a == IR_UN_NOTBOOL {
-            x86_imm8_reg(&mut *code, 6, X86_RAX, 1);
+            x86_imm8_reg(&mut *code, 6, r, 1);
         } else {
-            x86_reg_op(&mut *code, 247, -1, 2, X86_RAX);
+            x86_reg_op(&mut *code, 247, -1, 2, r);
         }
-        cg_store(&mut *code, &mut *cg, X86_RAX, dest);
+        cg_def_done(&mut *code, &mut *cg, dest, r);
         return;
     }
     if kind == IR_LOAD {
@@ -2215,45 +2401,20 @@ pub fn codegen_emit_instr(feros: i32, code: &mut Vec<i32>, cg: &mut Vec<i32>, fp
 // 16(%rbp), 24(%rbp), ...), the hidden out-pointer for a
 // struct/tuple return (extra last argument, after all
 // declared parameters — B0a ABI), then every instruction.
-pub fn codegen_emit_fn(feros: i32, alloc: i32, keeps: &Vec<i32>, runs: &Vec<i32>, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, fn_names: &Vec<String>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, f: i32, cerr: &mut Vec<String>) {
+pub fn codegen_emit_fn(feros: i32, pl: &RaPlans, code: &mut Vec<i32>, fp: &mut Vec<i32>, fk: &mut Vec<i32>, fnm: &mut Vec<String>, ff: &mut Vec<i32>, fl: &mut Vec<i32>, sn: &mut Vec<String>, so: &mut Vec<i32>, labf: &mut Vec<i32>, labi: &mut Vec<i32>, labo: &mut Vec<i32>, ins: &Vec<i32>, ich: &Vec<i32>, call_names: &Vec<String>, strs: &Vec<String>, asm_strs: &Vec<String>, irt: &Vec<i32>, irch: &Vec<i32>, iss: &Vec<String>, fn_names: &Vec<String>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, f: i32, cerr: &mut Vec<String>) {
     let name = format!("{}", fn_names[f]);
     let base = f * IR_FN_STRIDE;
     let ret_ptr = fn_meta[base + 1];
     let ins_start = fn_meta[base + 2];
     let ins_len = fn_meta[base + 3];
     let ntemps = fn_meta[base + 4];
-    let params_start = fn_meta[base + 5];
     let params_len = fn_meta[base + 6];
     let ptemps_start = fn_meta[base + 7];
     let nparams = params_len / 2;
     // Which temps are constants or live in registers, and
     // which instruction pairs are emitted as one (see
-    // `codegen_regalloc.fer`). A program without recorded
-    // multi-slot runs (hand-built IR) keeps every temp in its
-    // slot. Registers are Linux-only here.
-    let mut cg = ra_cg_new(ntemps);
-    let mut fuse = opt_zeros(ins_len);
-    let mut ar_head = ra_fill(ins_len, -1);
-    let mut ar: Vec<i32> = Vec::new();
-    if runs.len() > 0 {
-        let mut params: Vec<i32> = Vec::new();
-        let mut p = 0;
-        while p < nparams {
-            params.push(fnch[ptemps_start + p]);
-            p += 1;
-        }
-        if ret_ptr >= 0 {
-            params.push(ret_ptr);
-        }
-        let mut pinned = opt_zeros(ntemps);
-        let asm_free = ra_pinned(ins, ich, ins_start, ins_len, f, runs, &mut pinned);
-        ra_shortcuts(ins, ich, ins_start, ins_len, &pinned, &params, &mut fuse, &mut cg);
-        if alloc == 1 && asm_free {
-            ra_plan(ins, ich, ins_start, ins_len, &params, keeps, &pinned, &fuse, &mut cg, &mut ar_head, &mut ar);
-        } else if alloc == 1 {
-            ra_save_all(&mut cg);
-        }
-    }
+    // `codegen_regalloc.fer`).
+    let mut cg = ra_cg_of(pl, f);
     let frame = (((ntemps + cg[CG_NSAVED]) * 8 + 15) / 16) * 16;
     x86_sym_add(&mut *sn, &mut *so, &*code, &name);
     x86_b(&mut *code, 85);
@@ -2286,54 +2447,88 @@ pub fn codegen_emit_fn(feros: i32, alloc: i32, keeps: &Vec<i32>, runs: &Vec<i32>
         x86_mov_reg_to_slot(&mut *code, cg[CG_SAVED + k], ntemps + k);
         k += 1;
     }
+    // Incoming arguments: slots first, then the registers (they
+    // may trade places), then the ones on the stack. Parameters
+    // nothing reads are left alone.
+    let mut incoming: Vec<i32> = Vec::new();
+    let mut from: Vec<i32> = Vec::new();
+    let mut to: Vec<i32> = Vec::new();
     let mut i = 0;
     while i < nparams {
-        let t = fnch[ptemps_start + i];
-        if i < 6 {
-            cg_store(&mut *code, &mut cg, codegen_arg_reg(i), t);
-        } else {
-            let off = 16 + 8 * (i - 6);
-            x86_mem_rbp(&mut *code, 139, -1, X86_RAX, off);
-            cg_store(&mut *code, &mut cg, X86_RAX, t);
-        }
+        incoming.push(fnch[ptemps_start + i]);
         i += 1;
     }
     if ret_ptr >= 0 {
-        let t = ret_ptr;
-        let idx = nparams;
-        if idx < 6 {
-            cg_store(&mut *code, &mut cg, codegen_arg_reg(idx), t);
-        } else {
-            let off = 16 + 8 * (idx - 6);
-            x86_mem_rbp(&mut *code, 139, -1, X86_RAX, off);
-            cg_store(&mut *code, &mut cg, X86_RAX, t);
-        }
+        incoming.push(ret_ptr);
     }
+    i = 0;
+    while i < incoming.len() && i < 6 {
+        let t = incoming[i];
+        let flag = cg[CG_HDR + 3 * ntemps + t];
+        let r = cg_reg_of(&cg, t);
+        if flag != CG_DEAD {
+            if r < 0 || flag == CG_HOME {
+                x86_mov_reg_to_slot(&mut *code, codegen_arg_reg(i), t);
+            }
+            if r >= 0 {
+                from.push(codegen_arg_reg(i));
+                to.push(r);
+            }
+        }
+        i += 1;
+    }
+    cg_move_regs(&mut *code, &mut from, &mut to);
+    while i < incoming.len() {
+        let t = incoming[i];
+        if cg[CG_HDR + 3 * ntemps + t] != CG_DEAD {
+            x86_mem_rbp(&mut *code, 139, -1, X86_RAX, 16 + 8 * (i - 6));
+            cg_store(&mut *code, &mut cg, X86_RAX, t);
+            cg_store_home(&mut *code, &cg, t);
+        }
+        i += 1;
+    }
+    cg[CG_LS_POS] = -1;
+    let mut defs: Vec<i32> = Vec::new();
     let mut j = 0;
     while j < ins_len {
         let row = ins_start + j;
-        // Registers a call here would destroy: home slot
-        // before, back after.
-        let mut e = ar_head[j];
+        // Registers lost here: home slot before, back after.
+        let mut e = pl.before[row];
         while e >= 0 {
-            x86_mov_reg_to_slot(&mut *code, ar[e + 1], ar[e]);
-            e = ar[e + 2];
+            x86_mov_reg_to_slot(&mut *code, pl.chain[e + 1], pl.chain[e]);
+            e = pl.chain[e + 2];
         }
-        if fuse[j] == 1 {
+        if pl.fuse[row] == 1 {
             cg_cmp_jump(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut cg, ins, f, row);
             j += 1;
-        } else if fuse[j] == 2 {
+        } else if pl.fuse[row] == 2 {
             cg_index_access(&mut *code, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut cg, ins, row);
             j += 1;
         } else {
+            // A runtime helper may change every register: its
+            // operands and result are in their home slots.
+            let hide = ra_in_slots(ins, row);
+            if hide {
+                cg[CG_HIDE] = 1;
+            }
             codegen_emit_instr(feros, &mut *code, &mut cg, &mut *fp, &mut *fk, &mut *fnm, &mut *ff, &mut *fl, &mut *labf, &mut *labi, &mut *labo, &*ins, &*ich, &*call_names, &*strs, &*asm_strs, &*irt, &*irch, &*iss, f, row, &mut *cerr);
-            e = ar_head[j];
+            cg[CG_HIDE] = 0;
+            if !hide {
+                defs.clear();
+                opt_defs(ins, row, &mut defs);
+                k = 0;
+                while k < defs.len() {
+                    cg_store_home(&mut *code, &cg, defs[k]);
+                    k += 1;
+                }
+            }
+            e = pl.after[row];
             if e >= 0 {
                 cg[CG_LS_POS] = -1;
             }
             while e >= 0 {
-                x86_mov_slot_to_reg(&mut *code, ar[e], ar[e + 1]);
-                e = ar[e + 2];
+                x86_mov_slot_to_reg(&mut *code, pl.chain[e], pl.chain[e + 1]);
+                e = pl.chain[e + 2];
             }
         }
         j += 1;
@@ -2556,10 +2751,11 @@ pub fn codegen_emit_impl(prog: &IrProgram, feros: i32, heap_bytes: i32) -> Codeg
     x86_mov_imm32_reg(&mut code, X86_RAX, 231);
     x86_syscall_target(&mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, feros);
     let mut cerr: Vec<String> = Vec::new();
-    let keeps = ra_keeps(&fn_names, &call_names);
+    // Registers on the hosted target only.
+    let plans = ra_plan_program(&ins, &ich, &fn_meta, &fnch, &prog.fn_multi, &ra_callees(&fn_names, &call_names), fn_names.len(), 1 - feros);
     let mut f = 0;
     while f < fn_names.len() {
-        codegen_emit_fn(feros, 1 - feros, &keeps, &prog.fn_multi, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
+        codegen_emit_fn(feros, &plans, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
         f += 1;
     }
     if cerr.len() > 0 {
@@ -2738,10 +2934,10 @@ pub fn codegen_emit_freestanding(prog: &IrProgram, text_base: i32, multiboot: i3
         runtime_halt(0, &mut code);
     }
     let mut cerr: Vec<String> = Vec::new();
-    let keeps = ra_keeps(&fn_names, &call_names);
+    let plans = ra_plan_program(&ins, &ich, &fn_meta, &fnch, &prog.fn_multi, &ra_callees(&fn_names, &call_names), fn_names.len(), 0);
     let mut f = 0;
     while f < fn_names.len() {
-        codegen_emit_fn(0, 0, &keeps, &prog.fn_multi, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
+        codegen_emit_fn(0, &plans, &mut code, &mut fp, &mut fk, &mut fnm, &mut ff, &mut fl, &mut sn, &mut so, &mut labf, &mut labi, &mut labo, &ins, &ich, &call_names, &strs, &asm_strs, &irt, &irch, &iss, &fn_names, &fn_meta, &fnch, f, &mut cerr);
         f += 1;
     }
     if cerr.len() > 0 {

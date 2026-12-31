@@ -4,12 +4,13 @@
 // `codegen/regalloc.fer`; the buildable file is this flat one
 // (STRUCTURE.md §1.1) — see the header of `common_span.fer`.
 //
-// Linear-scan register allocation for scalar temps: the port
-// of `src/regalloc.rs` (read its module doc first). It decides,
-// per function, which temps live in a register instead of
-// their stack slot, which compares fuse with the jump after
-// them, which element addresses fold into the load/store after
-// them, and which temps are plain constant operands.
+// Priority-based register allocation for scalar temps: the
+// port of `src/regalloc.rs` (read its module doc first; design
+// in docs/design/REGALLOC-V2.md). It decides, per function,
+// which temps live in a register instead of their stack slot,
+// which compares fuse with the jump after them, which element
+// addresses fold into the load/store after them, and which
+// temps are plain constant operands.
 //
 // THE `cg` VECTOR. Everything the emitter needs to know about
 // the current function's temps travels in one `Vec<i32>`:
@@ -18,9 +19,17 @@
 //                     temp (the store/reload peephole)
 //   cg[CG_NSAVED]     callee-saved registers this function uses
 //   cg[CG_SAVED + k]  the k-th of them (saved in slot `n + k`)
+//   cg[CG_HIDE]       1 while a runtime helper is emitted: it
+//                     may change every register, so operands and
+//                     result are in their home slots
+//   cg[CG_MASK]       registers this function may change
 //   cg[CG_HDR + t]            register of temp `t`, or -1
 //   cg[CG_HDR + n + t]        1 when `t` is a constant operand
 //   cg[CG_HDR + 2 * n + t]    ... and its value
+//   cg[CG_HDR + 3 * n + t]    CG_HOME: written once, the home
+//                             slot also holds the value from
+//                             then on; CG_DEAD: a parameter
+//                             nothing reads
 
 mod ir_ir;
 mod ir_flow;
@@ -32,11 +41,19 @@ pub const CG_LS_REG: i32 = 2;
 pub const CG_LS_TEMP: i32 = 3;
 pub const CG_NSAVED: i32 = 4;
 pub const CG_SAVED: i32 = 5;
-pub const CG_HDR: i32 = 10;
+pub const CG_HIDE: i32 = 10;
+pub const CG_MASK: i32 = 11;
+pub const CG_HDR: i32 = 12;
 
-// Minimum summed gain (weighted accesses, 8 per access inside
-// a loop) for a register to be worth its save/restore.
-pub const RA_MIN_REG_GAIN: i32 = 64;
+pub const CG_HOME: i32 = 1;
+pub const CG_DEAD: i32 = 2;
+
+// Sets of registers, one bit per register number: all, and
+// RSI, RDI, R8..R11 and RCX. No inline instruction uses the
+// first six as scratch (those are RAX and RDX, some RCX); a
+// call may destroy them all; never saved.
+pub const RA_ALL: i32 = 65535;
+pub const RA_VOLATILE: i32 = 4034;
 
 // A fresh `cg` for a function with `n` temps: every temp in
 // its slot, no constant operands.
@@ -55,7 +72,7 @@ pub fn ra_cg_new(n: i32) -> Vec<i32> {
         i += 1;
     }
     i = 0;
-    while i < 2 * n {
+    while i < 3 * n {
         cg.push(0);
         i += 1;
     }
@@ -72,10 +89,26 @@ pub fn ra_fill(n: i32, v: i32) -> Vec<i32> {
     return out;
 }
 
-// RSI, RDI, R8..R11: free inside runs of inline instructions
-// only (every call may destroy them), never saved.
-pub fn ra_is_volatile(r: i32) -> bool {
-    return r >= 6 && r <= 11;
+// RBX, R12..R15: callee-saved.
+pub fn ra_is_saved(r: i32) -> bool {
+    return r == 3 || r >= 12;
+}
+
+// Register of argument `k` (below 6).
+pub fn ra_arg_reg(k: i32) -> i32 {
+    if k == 0 {
+        return 7;
+    }
+    if k == 1 {
+        return 6;
+    }
+    if k == 2 {
+        return 2;
+    }
+    if k == 3 {
+        return 1;
+    }
+    return k + 4;
 }
 
 // Emitted without any call, using only RAX/RCX/RDX/XMM as
@@ -95,21 +128,57 @@ pub fn ra_is_inline(rows: &Vec<i32>, i: i32) -> bool {
     if k == IR_STRLEN || k == IR_VECLEN || k == IR_VECDATA || k == IR_VECINDEXADDR || k == IR_SLICELEN || k == IR_SLICEDATA || k == IR_SLICEINDEXADDR || k == IR_ENUMTAG || k == IR_ENUMPAYLOAD || k == IR_STRINDEX {
         return true;
     }
+    if k == IR_STRCONST || k == IR_FNADDR || k == IR_VTABLEADDR || k == IR_VOLATILELOAD || k == IR_VOLATILESTORE || k == IR_SIMD || k == IR_EXIT {
+        return true;
+    }
     return k == IR_JUMP || k == IR_JUMPIF || k == IR_JUMPIFNOT || k == IR_LABEL || k == IR_RETURN;
 }
 
-// Does the instruction call code that may change RBX/R12-R15?
-// `keeps[c]` is 1 when call name `c` is a Ferra function that
-// saves the registers it uses.
-pub fn ra_clobbers(rows: &Vec<i32>, i: i32, keeps: &Vec<i32>) -> bool {
+// Emitted without touching RCX.
+pub fn ra_keeps_rcx(rows: &Vec<i32>, i: i32, cg: &Vec<i32>) -> bool {
     let k = ir_ins_kind(rows, i);
-    if k == IR_CALL {
-        return keeps[ir_ins_a(rows, i)] == 0;
-    }
-    if k == IR_STRCONST || k == IR_FNADDR || k == IR_VTABLEADDR || k == IR_VOLATILELOAD || k == IR_VOLATILESTORE || k == IR_SIMD || k == IR_EXIT {
+    if k == IR_BIN {
+        let op = ir_ins_a(rows, i);
+        if op == IR_BIN_ADD || op == IR_BIN_SUB || op == IR_BIN_MUL || op == IR_BIN_BITAND || op == IR_BIN_BITOR || op == IR_BIN_BITXOR || (op >= IR_BIN_EQ && op <= IR_BIN_GE) {
+            return true;
+        }
+        let n = cg[CG_N];
+        let rhs = ir_ins_c(rows, i);
+        if op == IR_BIN_SHL || op == IR_BIN_SHR {
+            return cg[CG_HDR + n + rhs] == 1;
+        }
+        if op == IR_BIN_DIV || op == IR_BIN_MOD {
+            let v = cg[CG_HDR + 2 * n + rhs];
+            return cg[CG_HDR + n + rhs] == 1 && v > 1 && (v & (v - 1)) == 0;
+        }
         return false;
     }
-    return !ra_is_inline(rows, i);
+    if k == IR_UN {
+        return ir_ins_a(rows, i) != IR_UN_NEGFLOAT;
+    }
+    if k == IR_CONST || k == IR_FLOATCONST || k == IR_STRCONST || k == IR_FNADDR || k == IR_COPY || k == IR_LOAD || k == IR_STORE || k == IR_LOADOFF || k == IR_STOREOFF || k == IR_ADDROF {
+        return true;
+    }
+    if k == IR_STRLEN || k == IR_VECLEN || k == IR_VECDATA || k == IR_VECINDEXADDR || k == IR_SLICEINDEXADDR || k == IR_ENUMTAG || k == IR_ENUMPAYLOAD {
+        return true;
+    }
+    return k == IR_JUMP || k == IR_JUMPIF || k == IR_JUMPIFNOT || k == IR_LABEL;
+}
+
+// The result is written after every operand has been read, so
+// it may share a register with an operand that ends here.
+pub fn ra_writes_last(rows: &Vec<i32>, i: i32) -> bool {
+    let k = ir_ins_kind(rows, i);
+    if k == IR_BIN {
+        return ra_is_inline(rows, i);
+    }
+    return k == IR_COPY || k == IR_LOAD || k == IR_LOADOFF || k == IR_VECLEN || k == IR_VECDATA || k == IR_VECINDEXADDR || k == IR_SLICEINDEXADDR || k == IR_STRINDEX || k == IR_UN || k == IR_CALL;
+}
+
+// Does the emitter have to hide the registers from this
+// instruction (it reads and writes the home slots)?
+pub fn ra_in_slots(rows: &Vec<i32>, i: i32) -> bool {
+    return ir_ins_kind(rows, i) != IR_CALL && !ra_is_inline(rows, i);
 }
 
 // Inline asm may change any register, named or not (`cpuid`
@@ -125,9 +194,9 @@ pub fn ra_save_all(cg: &mut Vec<i32>) {
     cg[CG_NSAVED] = regs.len() as i32;
 }
 
-// Per call-name index: 1 when it names a function of the
-// program (they all save the registers they use).
-pub fn ra_keeps(fn_names: &Vec<String>, call_names: &Vec<String>) -> Vec<i32> {
+// Per call-name index: the function of the program it names,
+// or -1.
+pub fn ra_callees(fn_names: &Vec<String>, call_names: &Vec<String>) -> Vec<i32> {
     let mut size = 64;
     while size < 2 * fn_names.len() {
         size = size * 2;
@@ -147,10 +216,10 @@ pub fn ra_keeps(fn_names: &Vec<String>, call_names: &Vec<String>) -> Vec<i32> {
     let mut c = 0;
     while c < call_names.len() {
         let mut h = ra_hash(&call_names[c]) & (size - 1);
-        let mut found = 0;
-        while table[h] >= 0 && found == 0 {
+        let mut found = -1;
+        while table[h] >= 0 && found < 0 {
             if fn_names[table[h]] == call_names[c] {
-                found = 1;
+                found = table[h];
             }
             h = (h + 1) & (size - 1);
         }
@@ -188,11 +257,12 @@ pub fn ra_shortcuts(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, pinned: &
         bad[skip[i]] = 1;
         i += 1;
     }
+    let mut us: Vec<i32> = Vec::new();
     i = 0;
     while i < ni {
         let row = lo + i;
         let k = ir_ins_kind(rows, row);
-        let mut us: Vec<i32> = Vec::new();
+        us.clear();
         opt_uses(rows, ich, row, &mut us);
         // Which operands may be constants.
         let mut only_first = false;
@@ -217,12 +287,12 @@ pub fn ra_shortcuts(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, pinned: &
             }
             u += 1;
         }
-        let mut ds: Vec<i32> = Vec::new();
-        opt_defs(rows, row, &mut ds);
+        us.clear();
+        opt_defs(rows, row, &mut us);
         u = 0;
-        while u < ds.len() {
-            if ds[u] >= 0 && ds[u] < n {
-                ndefs[ds[u]] += 1;
+        while u < us.len() {
+            if us[u] >= 0 && us[u] < n {
+                ndefs[us[u]] += 1;
             }
             u += 1;
         }
@@ -244,7 +314,7 @@ pub fn ra_shortcuts(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, pinned: &
             let op = ir_ins_a(rows, row);
             let k2 = ir_ins_kind(rows, row + 1);
             if op >= IR_BIN_EQ && op <= IR_BIN_GE && (k2 == IR_JUMPIF || k2 == IR_JUMPIFNOT) && ir_ins_b(rows, row + 1) == ir_ins_dest(rows, row) {
-                fuse[i] = 1;
+                fuse[lo + i] = 1;
                 pairs[ir_ins_dest(rows, row)] += 1;
             }
         }
@@ -256,7 +326,7 @@ pub fn ra_shortcuts(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, pinned: &
                 next = k2 == IR_LOAD || ir_ins_b(rows, row + 1) != t;
             }
             if next && nuses[t] == 1 && pinned[t] == 0 {
-                fuse[i] = 2;
+                fuse[lo + i] = 2;
             }
         }
         i += 1;
@@ -265,10 +335,10 @@ pub fn ra_shortcuts(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, pinned: &
     // read must be the jump of its own pair.
     i = 0;
     while i < ni {
-        if fuse[i] == 1 {
+        if fuse[lo + i] == 1 {
             let t = ir_ins_dest(rows, lo + i);
             if pairs[t] != nuses[t] {
-                fuse[i] = 0;
+                fuse[lo + i] = 0;
             }
         }
         i += 1;
@@ -279,169 +349,622 @@ pub fn ra_shortcuts(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, pinned: &
 // `i` as `temp * 2 + is_def`: a fused compare defines nothing
 // and its jump reads nothing; likewise for a folded element
 // address; constant operands are not accesses.
-pub fn ra_accesses(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, i: i32, fuse: &Vec<i32>, cg: &Vec<i32>, out: &mut Vec<i32>) {
+// `buf` is scratch.
+pub fn ra_accesses(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, i: i32, fuse: &Vec<i32>, cg: &Vec<i32>, buf: &mut Vec<i32>, out: &mut Vec<i32>) {
     let n = cg[CG_N];
     let row = lo + i;
-    let mut ds: Vec<i32> = Vec::new();
-    let mut us: Vec<i32> = Vec::new();
     let mut prev = 0;
     if i > 0 {
-        prev = fuse[i - 1];
+        prev = fuse[row - 1];
     }
     if prev == 1 {
         return;
     }
+    buf.clear();
+    let mut ndefs = 0;
     if prev == 2 {
         if ir_ins_kind(rows, row) == IR_LOAD {
-            ds.push(ir_ins_dest(rows, row));
+            buf.push(ir_ins_dest(rows, row));
+            ndefs = 1;
         } else {
-            us.push(ir_ins_b(rows, row));
+            buf.push(ir_ins_b(rows, row));
         }
     } else {
-        if fuse[i] == 0 {
-            opt_defs(rows, row, &mut ds);
+        if fuse[row] == 0 {
+            opt_defs(rows, row, &mut *buf);
         }
-        opt_uses(rows, ich, row, &mut us);
+        ndefs = buf.len();
+        opt_uses(rows, ich, row, &mut *buf);
     }
     let mut k = 0;
-    while k < ds.len() {
-        let t = ds[k];
+    while k < buf.len() {
+        let t = buf[k];
         if t >= 0 && t < n && cg[CG_HDR + n + t] == 0 {
-            out.push(t * 2 + 1);
-        }
-        k += 1;
-    }
-    k = 0;
-    while k < us.len() {
-        let t = us[k];
-        if t >= 0 && t < n && cg[CG_HDR + n + t] == 0 {
-            out.push(t * 2);
+            if k < ndefs {
+                out.push(t * 2 + 1);
+            } else {
+                out.push(t * 2);
+            }
         }
         k += 1;
     }
 }
 
-// Stable counting sort of `order` by `key[order[i]]`, keys in
-// `0..nkeys`.
-pub fn ra_sort_by(order: &Vec<i32>, key: &Vec<i32>, nkeys: i32) -> Vec<i32> {
-    let mut at: Vec<i32> = opt_zeros(nkeys + 1);
-    let mut i = 0;
-    while i < order.len() {
-        at[key[order[i]] + 1] += 1;
-        i += 1;
+// ---------- the plan ----------
+//
+// Everything below mirrors `plan` in `src/regalloc.rs`: every
+// unpinned temp is described by the exact ranges where it is
+// live and gets a register whose ranges do not overlap, best
+// gain first. A temp whose register is lost at a call or
+// runtime helper is stored to its home slot before it and
+// loaded back after it.
+
+// Plans of a whole program. Per function `f` its `cg` starts
+// at `cg[cg_at[f]]`; `fuse`, `before` and `after` are indexed
+// by program row. `before`/`after` are heads of chains in
+// `chain`: triples `[temp, register, next]`, -1 ends one.
+pub struct RaPlans {
+    cg: Vec<i32>,
+    cg_at: Vec<i32>,
+    fuse: Vec<i32>,
+    before: Vec<i32>,
+    after: Vec<i32>,
+    chain: Vec<i32>,
+}
+
+// Allocate every function, callees before callers, so that a
+// call only gives up the registers its callee changes. Inside
+// a recursion cycle all volatile registers count. With
+// `alloc` 0 only the emission shortcuts are decided. A program
+// without recorded multi-slot runs (hand-built IR) keeps every
+// temp in its slot.
+pub fn ra_plan_program(rows: &Vec<i32>, ich: &Vec<i32>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, runs: &Vec<i32>, callee: &Vec<i32>, nfns: i32, alloc: i32) -> RaPlans {
+    let nrows = opt_row_count(rows);
+    let mut pl = RaPlans {
+        cg: Vec::new(),
+        cg_at: ra_fill(nfns, -1),
+        fuse: opt_zeros(nrows),
+        before: ra_fill(nrows, -1),
+        after: ra_fill(nrows, -1),
+        chain: Vec::new(),
+    };
+    // Volatile registers each function may change; all of them
+    // until it is planned.
+    let mut masks: Vec<i32> = ra_fill(nfns, RA_VOLATILE);
+    let mut seen: Vec<i32> = opt_zeros(nfns);
+    // Open functions, and the next row of each to look at
+    // (backwards).
+    let mut st_f: Vec<i32> = Vec::new();
+    let mut st_r: Vec<i32> = Vec::new();
+    let mut root = 0;
+    while root < nfns {
+        if seen[root] == 0 {
+            seen[root] = 1;
+            st_f.push(root);
+            st_r.push(ra_fn_end(fn_meta, root));
+        }
+        while st_f.len() > 0 {
+            let top = st_f.len() - 1;
+            let f = st_f[top];
+            let lo = fn_meta[f * IR_FN_STRIDE + 2];
+            let mut r = st_r[top];
+            let mut found = -1;
+            while r > lo && found < 0 {
+                r -= 1;
+                if ir_ins_kind(rows, r) == IR_CALL {
+                    let c = callee[ir_ins_a(rows, r)];
+                    if c >= 0 && seen[c] == 0 {
+                        found = c;
+                    }
+                }
+            }
+            st_r[top] = r;
+            if found >= 0 {
+                seen[found] = 1;
+                st_f.push(found);
+                st_r.push(ra_fn_end(fn_meta, found));
+            } else {
+                st_f.pop();
+                st_r.pop();
+                ra_plan_fn(rows, ich, fn_meta, fnch, runs, callee, f, alloc, &mut masks, &mut pl);
+            }
+        }
+        root += 1;
     }
-    i = 0;
-    while i < nkeys {
-        at[i + 1] += at[i];
-        i += 1;
+    return pl;
+}
+
+pub fn ra_fn_end(fn_meta: &Vec<i32>, f: i32) -> i32 {
+    return fn_meta[f * IR_FN_STRIDE + 2] + fn_meta[f * IR_FN_STRIDE + 3];
+}
+
+pub fn ra_plan_fn(rows: &Vec<i32>, ich: &Vec<i32>, fn_meta: &Vec<i32>, fnch: &Vec<i32>, runs: &Vec<i32>, callee: &Vec<i32>, f: i32, alloc: i32, masks: &mut Vec<i32>, pl: &mut RaPlans) {
+    let base = f * IR_FN_STRIDE;
+    let lo = fn_meta[base + 2];
+    let ni = fn_meta[base + 3];
+    let n = fn_meta[base + 4];
+    let mut cg = ra_cg_new(n);
+    if runs.len() > 0 {
+        let mut params: Vec<i32> = Vec::new();
+        let mut p = 0;
+        while p < fn_meta[base + 6] / 2 {
+            params.push(fnch[fn_meta[base + 7] + p]);
+            p += 1;
+        }
+        if fn_meta[base + 1] >= 0 {
+            params.push(fn_meta[base + 1]);
+        }
+        let mut pinned = opt_zeros(n);
+        let asm_free = ra_pinned(rows, ich, lo, ni, f, runs, &mut pinned);
+        ra_shortcuts(rows, ich, lo, ni, &pinned, &params, &mut pl.fuse, &mut cg);
+        if alloc == 1 && asm_free {
+            ra_plan(rows, ich, lo, ni, &params, callee, &*masks, &pinned, &mut cg, &mut *pl);
+        } else {
+            cg[CG_MASK] = RA_ALL;
+            if alloc == 1 {
+                ra_save_all(&mut cg);
+            }
+        }
+        masks[f] = cg[CG_MASK] & RA_VOLATILE;
     }
-    let mut out: Vec<i32> = opt_zeros(order.len());
-    i = 0;
-    while i < order.len() {
-        let k = key[order[i]];
-        out[at[k]] = order[i];
-        at[k] += 1;
-        i += 1;
+    pl.cg_at[f] = pl.cg.len();
+    let mut k = 0;
+    while k < cg.len() {
+        pl.cg.push(cg[k]);
+        k += 1;
+    }
+}
+
+// The `cg` of function `f`, to emit it with.
+pub fn ra_cg_of(pl: &RaPlans, f: i32) -> Vec<i32> {
+    let at = pl.cg_at[f];
+    let len = CG_HDR + 4 * pl.cg[at + CG_N];
+    let mut out: Vec<i32> = Vec::new();
+    out.reserve(len);
+    let mut k = 0;
+    while k < len {
+        out.push(pl.cg[at + k]);
+        k += 1;
     }
     return out;
 }
 
-// Allocate registers for one function (`plan` in
-// `src/regalloc.rs`): fills `cg`'s registers and saved list.
-// `params` are the incoming parameter temps. Temps live across
-// a call that destroys their register are chained per
-// instruction: `ar_head[i]` -> index into `ar` triples
-// `[temp, reg, next]`, -1 ends the chain.
-pub fn ra_plan(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, params: &Vec<i32>, keeps: &Vec<i32>, pinned: &Vec<i32>, fuse: &Vec<i32>, cg: &mut Vec<i32>, ar_head: &mut Vec<i32>, ar: &mut Vec<i32>) {
-    let n = cg[CG_N];
-    if n == 0 || ni == 0 {
+// Registers lost at a row: a set, or -1 when it is emitted
+// inline (`kill` in `src/regalloc.rs`).
+pub fn ra_kill(rows: &Vec<i32>, row: i32, callee: &Vec<i32>, masks: &Vec<i32>) -> i32 {
+    if ir_ins_kind(rows, row) == IR_CALL {
+        let c = callee[ir_ins_a(rows, row)];
+        if c < 0 {
+            return RA_ALL;
+        }
+        let mut set = masks[c];
+        let mut k = 0;
+        while k < 6 && k < ir_ins_llen(rows, row) {
+            set = set | (1 << ra_arg_reg(k));
+            k += 1;
+        }
+        return set;
+    }
+    if ra_is_inline(rows, row) {
+        return -1;
+    }
+    return RA_ALL;
+}
+
+// Set the bits `s..=e` of the bitmap that starts at word `at`.
+pub fn ra_range_take(map: &mut Vec<i32>, at: i32, s: i32, e: i32) {
+    let ones = 0 - 1;
+    let mut w = s / 64;
+    let last = e / 64;
+    while w <= last {
+        let mut m = ones;
+        if w == s / 64 {
+            m = m << (s & 63);
+        }
+        if w == last {
+            m = m & (ones >> (63 - (e & 63)));
+        }
+        map[at + w] = map[at + w] | m;
+        w += 1;
+    }
+}
+
+// Are the bits `s..=e` of that bitmap all clear?
+pub fn ra_range_free(map: &Vec<i32>, at: i32, s: i32, e: i32) -> bool {
+    let ones = 0 - 1;
+    let mut w = s / 64;
+    let last = e / 64;
+    while w <= last {
+        let x = map[at + w];
+        if x != 0 {
+            let mut m = ones;
+            if w == s / 64 {
+                m = m << (s & 63);
+            }
+            if w == last {
+                m = m & (ones >> (63 - (e & 63)));
+            }
+            if (x & m) != 0 {
+                return false;
+            }
+        }
+        w += 1;
+    }
+    return true;
+}
+
+// Members of the bitset `v[at..at + words]`, ascending.
+pub fn ra_bits(v: &Vec<i32>, at: i32, words: i32, out: &mut Vec<i32>) {
+    out.clear();
+    let mut w = 0;
+    while w < words {
+        let mut x = v[at + w];
+        let mut c = w * 64;
+        while x != 0 {
+            if (x & 255) == 0 {
+                x = x >> 8;
+                c += 8;
+            } else {
+                if (x & 1) != 0 {
+                    out.push(c);
+                }
+                x = x >> 1;
+                c += 1;
+            }
+        }
+        w += 1;
+    }
+}
+
+pub fn ra_bit(v: &Vec<i32>, at: i32, c: i32) -> bool {
+    return (v[at + c / 64] & (1 << (c & 63))) != 0;
+}
+
+pub fn ra_bit_set(v: &mut Vec<i32>, at: i32, c: i32) {
+    let w = at + c / 64;
+    v[w] = v[w] | (1 << (c & 63));
+}
+
+pub fn ra_bit_clear(v: &mut Vec<i32>, at: i32, c: i32) {
+    let w = at + c / 64;
+    let bit = 1 << (c & 63);
+    v[w] = (v[w] | bit) ^ bit;
+}
+
+// Ranges, hints and gains of the candidates of one function.
+pub struct RaCost {
+    nc: i32,
+    // Words per register in a bitmap of positions.
+    bw: i32,
+    // Live ranges `[start, end, next]`, ascending from
+    // seg_head[c].
+    seg: Vec<i32>,
+    seg_head: Vec<i32>,
+    // Moves the emitter drops when both sides get the same
+    // register: `[who, weight, next]`, `who` a register or 16 +
+    // another candidate.
+    hint: Vec<i32>,
+    hint_head: Vec<i32>,
+    // Net gain of candidate c in register r at c * 16 + r.
+    gain: Vec<i32>,
+    // Positions where RCX is overwritten.
+    rcx: Vec<i32>,
+}
+
+// Ranges are added backwards: joins the one right after.
+pub fn ra_add_seg(co: &mut RaCost, c: i32, s: i32, e: i32) {
+    let h = co.seg_head[c];
+    if h >= 0 && e + 1 >= co.seg[h] {
+        if s < co.seg[h] {
+            co.seg[h] = s;
+        }
         return;
     }
-    // Accesses, flattened: acc[acc_at[i]..acc_at[i + 1]].
-    let mut acc: Vec<i32> = Vec::new();
-    let mut acc_at: Vec<i32> = Vec::new();
-    // Labels and basic blocks.
-    let mut max_label = -1;
+    co.seg.push(s);
+    co.seg.push(e);
+    co.seg.push(h);
+    co.seg_head[c] = co.seg.len() - 3;
+}
+
+pub fn ra_add_hint(co: &mut RaCost, c: i32, who: i32, w: i32) {
+    co.hint.push(who);
+    co.hint.push(w);
+    co.hint.push(co.hint_head[c]);
+    co.hint_head[c] = co.hint.len() - 3;
+}
+
+// Summed weight of the hints of `c` that register `r` meets;
+// `below`: only those of candidates before it.
+pub fn ra_bonus(co: &RaCost, c: i32, r: i32, reg: &Vec<i32>, below: i32) -> i32 {
+    let mut sum = 0;
+    let mut h = co.hint_head[c];
+    while h >= 0 {
+        let who = co.hint[h];
+        if who < 16 {
+            if who == r {
+                sum += co.hint[h + 1];
+            }
+        } else if who - 16 < below && reg[who - 16] == r {
+            sum += co.hint[h + 1];
+        }
+        h = co.hint[h + 2];
+    }
+    return sum;
+}
+
+// `order` by `key` (indexed by member), highest first, stable.
+pub fn ra_sort_desc(order: &Vec<i32>, key: &Vec<i32>) -> Vec<i32> {
+    let n = order.len();
+    let mut a: Vec<i32> = ir_opt_copy_i32(order);
+    let mut b: Vec<i32> = opt_zeros(n);
+    let mut run = 1;
+    while run < n {
+        let mut at = 0;
+        while at < n {
+            let mut i = at;
+            let mut mid = at + run;
+            if mid > n {
+                mid = n;
+            }
+            let mut j = mid;
+            let mut end = mid + run;
+            if end > n {
+                end = n;
+            }
+            let mut k = at;
+            while k < end {
+                if i < mid && (j >= end || key[a[i]] >= key[a[j]]) {
+                    b[k] = a[i];
+                    i += 1;
+                } else {
+                    b[k] = a[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            at = end;
+        }
+        let mut k = 0;
+        while k < n {
+            a[k] = b[k];
+            k += 1;
+        }
+        run = run * 2;
+    }
+    return a;
+}
+
+// Give out registers in the order of `order`. Returns the
+// register of every candidate (-1 = slot) and, last, the total
+// gain.
+pub fn ra_assign(co: &RaCost, order: &Vec<i32>) -> Vec<i32> {
+    let nc = co.nc;
+    let regs: Vec<i32> = vec![6, 7, 8, 9, 10, 11, 1, 3, 12, 13, 14, 15];
+    let mut busy: Vec<i32> = opt_zeros(16 * co.bw);
+    let mut taken: Vec<i32> = opt_zeros(16);
+    let mut won: Vec<i32> = opt_zeros(16);
+    let mut reg: Vec<i32> = ra_fill(nc, -1);
+    let mut k = 0;
+    while k < co.bw {
+        busy[co.bw + k] = co.rcx[k];
+        k += 1;
+    }
+    let mut o = 0;
+    while o < order.len() {
+        let c = order[o];
+        let mut best = 0;
+        let mut pick = -1;
+        k = 0;
+        while k < 12 {
+            let r = regs[k];
+            let g = co.gain[c * 16 + r];
+            // A new callee-saved register costs its
+            // save/restore.
+            let mut first = 0;
+            if k >= 7 && taken[r] == 0 {
+                first = 32;
+            }
+            k += 1;
+            if g - first <= 0 {
+                continue;
+            }
+            let score = 4 * (g + ra_bonus(co, c, r, &reg, nc) - first);
+            if score <= best {
+                continue;
+            }
+            let mut fits = true;
+            let mut s = co.seg_head[c];
+            while s >= 0 && fits {
+                fits = ra_range_free(&busy, r * co.bw, co.seg[s], co.seg[s + 1]);
+                s = co.seg[s + 2];
+            }
+            if fits {
+                best = score;
+                pick = r;
+            }
+        }
+        if pick >= 0 {
+            reg[c] = pick;
+            taken[pick] = 1;
+            won[pick] += co.gain[c * 16 + pick];
+            let mut s = co.seg_head[c];
+            while s >= 0 {
+                ra_range_take(&mut busy, pick * co.bw, co.seg[s], co.seg[s + 1]);
+                s = co.seg[s + 2];
+            }
+        }
+        o += 1;
+    }
+    let mut total = 0;
+    k = 7;
+    while k < 12 {
+        let r = regs[k];
+        if taken[r] == 1 && won[r] > 32 {
+            total -= 32;
+        }
+        k += 1;
+    }
+    let mut c = 0;
+    while c < nc {
+        let r = reg[c];
+        if r >= 0 && ra_is_saved(r) && won[r] <= 32 {
+            reg[c] = -1;
+        }
+        c += 1;
+    }
+    c = 0;
+    while c < nc {
+        if reg[c] >= 0 {
+            total += co.gain[c * 16 + reg[c]] + ra_bonus(co, c, reg[c], &reg, c);
+        }
+        c += 1;
+    }
+    reg.push(total);
+    return reg;
+}
+
+// Jump target per instruction as an index into the function,
+// -1 when none. Label ids are program-wide: the table is
+// rebased on the smallest.
+pub fn ra_targets(rows: &Vec<i32>, lo: i32, ni: i32) -> Vec<i32> {
+    let mut min = 0;
+    let mut max = -1;
     let mut i = 0;
     while i < ni {
-        acc_at.push(acc.len());
-        ra_accesses(rows, ich, lo, i, fuse, &*cg, &mut acc);
-        if ir_ins_kind(rows, lo + i) == IR_LABEL && ir_ins_a(rows, lo + i) > max_label {
-            max_label = ir_ins_a(rows, lo + i);
-        }
-        i += 1;
-    }
-    acc_at.push(acc.len());
-    // Label ids are program-wide: rebase them on the smallest.
-    let mut min_label = max_label;
-    i = 0;
-    while i < ni {
-        if ir_ins_kind(rows, lo + i) == IR_LABEL && ir_ins_a(rows, lo + i) < min_label {
-            min_label = ir_ins_a(rows, lo + i);
-        }
-        i += 1;
-    }
-    let nlab = max_label - min_label + 1;
-    let mut label_pos: Vec<i32> = ra_fill(nlab, -1);
-    let mut block_of: Vec<i32> = Vec::new();
-    let mut block_start: Vec<i32> = Vec::new();
-    block_start.push(0);
-    let mut prev_kind = IR_CONST;
-    i = 0;
-    while i < ni {
-        let k = ir_ins_kind(rows, lo + i);
-        if k == IR_LABEL {
-            label_pos[ir_ins_a(rows, lo + i) - min_label] = i;
-        }
-        if i > 0 && (k == IR_LABEL || prev_kind == IR_JUMP || prev_kind == IR_JUMPIF || prev_kind == IR_JUMPIFNOT || prev_kind == IR_RETURN || prev_kind == IR_EXIT) {
-            block_start.push(i);
-        }
-        block_of.push(block_start.len() - 1);
-        prev_kind = k;
-        i += 1;
-    }
-    let nb = block_start.len();
-    block_start.push(ni);
-    // Jump target position per instruction, -1 when none; loop
-    // depth from back-edges.
-    let mut target: Vec<i32> = ra_fill(ni, -1);
-    let mut diff: Vec<i32> = opt_zeros(ni + 1);
-    i = 0;
-    while i < ni {
-        let k = ir_ins_kind(rows, lo + i);
-        if k == IR_JUMP || k == IR_JUMPIF || k == IR_JUMPIFNOT {
-            let l = ir_ins_a(rows, lo + i) - min_label;
-            if l >= 0 && l < nlab {
-                let p = label_pos[l];
-                target[i] = p;
-                if p >= 0 && p < i {
-                    diff[p] += 1;
-                    diff[i + 1] -= 1;
-                }
+        if ir_ins_kind(rows, lo + i) == IR_LABEL {
+            let l = ir_ins_a(rows, lo + i);
+            if max < 0 || l < min {
+                min = l;
+            }
+            if l > max {
+                max = l;
             }
         }
         i += 1;
     }
-    // Instruction weight: 8 per loop level, at most 4 levels.
-    let mut wt: Vec<i32> = Vec::new();
-    let mut depth = 0;
+    let mut pos: Vec<i32> = ra_fill(max - min + 1, -1);
     i = 0;
     while i < ni {
-        depth += diff[i];
-        let mut d = depth;
-        if d > 4 {
-            d = 4;
+        if ir_ins_kind(rows, lo + i) == IR_LABEL {
+            pos[ir_ins_a(rows, lo + i) - min] = i;
         }
-        let mut w = 1;
-        while d > 0 {
-            w = w * 8;
-            d -= 1;
-        }
-        wt.push(w);
         i += 1;
     }
-    // Candidates: unpinned, accessed at least twice.
+    let mut target: Vec<i32> = ra_fill(ni, -1);
+    i = 0;
+    while i < ni {
+        let k = ir_ins_kind(rows, lo + i);
+        if k == IR_JUMP || k == IR_JUMPIF || k == IR_JUMPIFNOT {
+            let l = ir_ins_a(rows, lo + i);
+            if l >= min && l <= max {
+                target[i] = pos[l - min];
+            }
+        }
+        i += 1;
+    }
+    return target;
+}
+
+// Weight of an access per instruction: 16, times 5 per loop
+// level around it (at most 4), halved per forward jump of the
+// same loop that skips it (at most 4).
+pub fn ra_weights(rows: &Vec<i32>, lo: i32, ni: i32, target: &Vec<i32>) -> Vec<i32> {
+    let mut diff: Vec<i32> = opt_zeros(ni + 1);
+    let mut i = 0;
+    while i < ni {
+        let p = target[i];
+        if p >= 0 && p < i {
+            diff[p] += 1;
+            diff[i + 1] -= 1;
+        }
+        i += 1;
+    }
+    let mut depth: Vec<i32> = Vec::new();
+    depth.reserve(ni);
+    let mut cur = 0;
+    i = 0;
+    while i < ni {
+        cur += diff[i];
+        depth.push(ra_clamp4(cur));
+        i += 1;
+    }
+    let mut skip: Vec<i32> = opt_zeros(ni + 1);
+    i = 0;
+    while i < ni {
+        let p = target[i];
+        if p > i && ir_ins_kind(rows, lo + i) != IR_JUMP && depth[p] == depth[i] {
+            skip[i + 1] += 1;
+            skip[p] -= 1;
+        }
+        i += 1;
+    }
+    cur = 0;
+    i = 0;
+    while i < ni {
+        cur += skip[i];
+        let mut w = 16;
+        let mut d = depth[i];
+        while d > 0 {
+            w = w * 5;
+            d -= 1;
+        }
+        depth[i] = w >> ra_clamp4(cur);
+        i += 1;
+    }
+    return depth;
+}
+
+pub fn ra_clamp4(x: i32) -> i32 {
+    if x < 0 {
+        return 0;
+    }
+    if x > 4 {
+        return 4;
+    }
+    return x;
+}
+
+// Allocate registers for one function: fills `cg` and the
+// `before`/`after` chains. `params` are the incoming parameter
+// temps in order.
+pub fn ra_plan(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, params: &Vec<i32>, callee: &Vec<i32>, masks: &Vec<i32>, pinned: &Vec<i32>, cg: &mut Vec<i32>, pl: &mut RaPlans) {
+    let n = cg[CG_N];
+    let mut kill: Vec<i32> = Vec::new();
+    kill.reserve(ni);
+    let mut set = 0;
+    let mut i = 0;
+    while i < ni {
+        let k = ra_kill(rows, lo + i, callee, masks);
+        kill.push(k);
+        if k >= 0 {
+            set = set | k;
+        }
+        i += 1;
+    }
+    cg[CG_MASK] = set;
+    if n == 0 || ni == 0 {
+        return;
+    }
+    let target = ra_targets(rows, lo, ni);
+    let wt = ra_weights(rows, lo, ni, &target);
+    // Accesses, flattened: acc[acc_at[i]..acc_at[i + 1]].
+    let mut acc: Vec<i32> = Vec::new();
+    let mut acc_at: Vec<i32> = Vec::new();
+    acc.reserve(3 * ni);
+    acc_at.reserve(ni + 1);
+    let mut buf: Vec<i32> = Vec::new();
+    i = 0;
+    while i < ni {
+        acc_at.push(acc.len());
+        ra_accesses(rows, ich, lo, i, &pl.fuse, &*cg, &mut buf, &mut acc);
+        i += 1;
+    }
+    acc_at.push(acc.len());
+    // Access counts and weights; a write weighs 3 reads (a value
+    // stored and read back right away waits for the store). A
+    // parameter is written on entry.
     let mut cnt: Vec<i32> = opt_zeros(n);
+    let mut ndefs: Vec<i32> = opt_zeros(n);
     let mut weight: Vec<i32> = opt_zeros(n);
     i = 0;
     while i < ni {
@@ -449,11 +972,29 @@ pub fn ra_plan(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, params: &Vec<i
         while a < acc_at[i + 1] {
             let t = acc[a] / 2;
             cnt[t] += 1;
-            weight[t] += wt[i];
+            if (acc[a] & 1) == 1 {
+                ndefs[t] += 1;
+                weight[t] += 3 * wt[i];
+            } else {
+                weight[t] += wt[i];
+            }
             a += 1;
         }
         i += 1;
     }
+    i = 0;
+    while i < params.len() {
+        let t = params[i];
+        if cnt[t] == 0 && pinned[t] == 0 {
+            cg[CG_HDR + 3 * n + t] = CG_DEAD;
+        } else {
+            cnt[t] += 1;
+            ndefs[t] += 1;
+            weight[t] += 16;
+        }
+        i += 1;
+    }
+    // Candidates: unpinned, accessed at least twice.
     let mut cid: Vec<i32> = ra_fill(n, -1);
     let mut cands: Vec<i32> = Vec::new();
     let mut t = 0;
@@ -468,50 +1009,468 @@ pub fn ra_plan(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, params: &Vec<i
     if nc == 0 {
         return;
     }
+    // Basic blocks: block_start[b]..block_start[b + 1].
+    let mut block_of: Vec<i32> = Vec::new();
+    let mut block_start: Vec<i32> = Vec::new();
+    block_of.reserve(ni);
+    block_start.push(0);
+    i = 0;
+    while i < ni {
+        if i > 0 && (ir_ins_kind(rows, lo + i) == IR_LABEL || flow_is_jump_end(ir_ins_kind(rows, lo + i - 1))) {
+            block_start.push(i);
+        }
+        block_of.push(block_start.len() - 1);
+        i += 1;
+    }
+    let nb = block_start.len();
+    block_start.push(ni);
     let words = (nc + 63) / 64;
     if nb * words > 1000000 {
         return;
     }
-    // Per-block upward-exposed uses and defs over candidates,
-    // as 64-bit words.
-    let mut ub: Vec<i32> = opt_zeros(nb * words);
-    let mut db: Vec<i32> = opt_zeros(nb * words);
-    // First and last position each candidate is touched at.
-    // Instruction i is at position i + 1; parameters arrive at 0.
-    let mut start: Vec<i32> = ra_fill(nc, ni + 2);
-    let mut end: Vec<i32> = opt_zeros(nc);
-    let mut reject: Vec<i32> = opt_zeros(nc);
+    // Accesses in terms of candidates from here on.
+    let mut kept = 0;
     i = 0;
     while i < ni {
-        let at = block_of[i] * words;
-        // Uses first, then defs.
-        let mut pass = 0;
-        while pass < 2 {
+        let mut a = acc_at[i];
+        let end = acc_at[i + 1];
+        acc_at[i] = kept;
+        while a < end {
+            let c = cid[acc[a] / 2];
+            if c >= 0 {
+                acc[kept] = c * 2 + (acc[a] & 1);
+                kept += 1;
+            }
+            a += 1;
+        }
+        i += 1;
+    }
+    acc_at[ni] = kept;
+    let mut live_in: Vec<i32> = opt_zeros(nb * words);
+    let mut live_out: Vec<i32> = opt_zeros(nb * words);
+    ra_liveness(rows, lo, &acc, &acc_at, &block_of, &block_start, &target, words, &mut live_in, &mut live_out);
+
+    // Live ranges. Instruction i reads at 2i+2 and writes at
+    // 2i+3 (at 2i+2 unless `ra_writes_last`); parameters arrive
+    // at 0. thru[kidx[i] * words..]: candidates live across an
+    // instruction that loses registers.
+    let mut co = RaCost {
+        nc: nc,
+        bw: (2 * ni + 4 + 63) / 64,
+        seg: Vec::new(),
+        seg_head: ra_fill(nc, -1),
+        hint: Vec::new(),
+        hint_head: ra_fill(nc, -1),
+        gain: opt_zeros(nc * 16),
+        rcx: Vec::new(),
+    };
+    let mut kidx: Vec<i32> = ra_fill(ni, -1);
+    let mut thru: Vec<i32> = Vec::new();
+    let mut nk = 0;
+    let mut open: Vec<i32> = opt_zeros(nc);
+    let mut live: Vec<i32> = opt_zeros(words);
+    let mut b = nb - 1;
+    while b >= 0 {
+        let bs = block_start[b];
+        let be = block_start[b + 1] - 1;
+        ra_bits(&live_out, b * words, words, &mut buf);
+        let mut w = 0;
+        while w < words {
+            live[w] = live_out[b * words + w];
+            w += 1;
+        }
+        let mut k = 0;
+        while k < buf.len() {
+            open[buf[k]] = 2 * be + 3;
+            k += 1;
+        }
+        i = be;
+        while i >= bs {
+            let mut at = 2 * i + 2;
+            if ra_writes_last(rows, lo + i) || (i > 0 && pl.fuse[lo + i - 1] == 2) {
+                at = 2 * i + 3;
+            }
             let mut a = acc_at[i];
             while a < acc_at[i + 1] {
-                let c = cid[acc[a] / 2];
-                if c >= 0 && (acc[a] & 1) == pass {
-                    let w = at + c / 64;
-                    let bit = 1 << (c & 63);
-                    if pass == 1 {
-                        db[w] = db[w] | bit;
-                    } else if (db[w] & bit) == 0 {
-                        ub[w] = ub[w] | bit;
+                if (acc[a] & 1) == 1 {
+                    let c = acc[a] / 2;
+                    let mut end = 2 * i + 3;
+                    if ra_bit(&live, 0, c) {
+                        end = open[c];
+                        ra_bit_clear(&mut live, 0, c);
                     }
-                    if i + 1 < start[c] {
-                        start[c] = i + 1;
-                    }
-                    if i + 1 > end[c] {
-                        end[c] = i + 1;
+                    ra_add_seg(&mut co, c, at, end);
+                }
+                a += 1;
+            }
+            if kill[i] >= 0 {
+                kidx[i] = nk * words;
+                nk += 1;
+                w = 0;
+                while w < words {
+                    thru.push(live[w]);
+                    w += 1;
+                }
+            }
+            a = acc_at[i];
+            while a < acc_at[i + 1] {
+                if (acc[a] & 1) == 0 {
+                    let c = acc[a] / 2;
+                    if !ra_bit(&live, 0, c) {
+                        ra_bit_set(&mut live, 0, c);
+                        open[c] = 2 * i + 2;
                     }
                 }
                 a += 1;
             }
-            pass += 1;
+            i -= 1;
+        }
+        ra_bits(&live, 0, words, &mut buf);
+        k = 0;
+        while k < buf.len() {
+            ra_add_seg(&mut co, buf[k], 2 * bs + 2, open[buf[k]]);
+            k += 1;
+        }
+        b -= 1;
+    }
+    // Live on entry without being a parameter (a path that reads
+    // it before writing): left in its slot.
+    let mut reject: Vec<i32> = opt_zeros(nc);
+    ra_bits(&live_in, 0, words, &mut buf);
+    i = 0;
+    while i < buf.len() {
+        reject[buf[i]] = 1;
+        i += 1;
+    }
+
+    // Cost of losing the register: anywhere (helpers) in
+    // `stores`/`reloads`, per volatile register (calls) in
+    // `lost_v`. A store is saved when the value is written once:
+    // it goes to the slot there and then (`CG_HOME`).
+    let mut stores: Vec<i32> = opt_zeros(nc);
+    let mut reloads: Vec<i32> = opt_zeros(nc);
+    let mut lost_v: Vec<i32> = opt_zeros(nc * 16);
+    let mut def_w: Vec<i32> = opt_zeros(nc);
+    i = 0;
+    while i < params.len() {
+        let c = cid[params[i]];
+        if c >= 0 {
+            reject[c] = 0;
+            let mut end = 0;
+            if ra_bit(&live_in, 0, c) {
+                end = 1;
+            }
+            ra_add_seg(&mut co, c, 0, end);
+            def_w[c] += 16;
+            if i < 6 {
+                ra_add_hint(&mut co, c, ra_arg_reg(i), 16);
+            }
         }
         i += 1;
     }
-    // Successors (at most two per block), then liveness.
+    i = 0;
+    while i < ni {
+        let w = wt[i];
+        let kind = ir_ins_kind(rows, lo + i);
+        let lost = kill[i];
+        if lost >= 0 {
+            ra_bits(&thru, kidx[i], words, &mut buf);
+            let mut k = 0;
+            while k < buf.len() {
+                let c = buf[k];
+                if lost != RA_ALL {
+                    let mut r = 0;
+                    while r < 12 {
+                        if (lost & (1 << r)) != 0 {
+                            lost_v[c * 16 + r] += w;
+                        }
+                        r += 1;
+                    }
+                } else {
+                    stores[c] += w;
+                    reloads[c] += w;
+                }
+                k += 1;
+            }
+        }
+        let mut a = acc_at[i];
+        while a < acc_at[i + 1] {
+            let c = acc[a] / 2;
+            if (acc[a] & 1) == 1 {
+                def_w[c] += w;
+            }
+            // A helper reads and writes the slot.
+            if lost >= 0 && kind != IR_CALL {
+                if (acc[a] & 1) == 1 {
+                    reloads[c] += 2 * w;
+                } else {
+                    stores[c] += w;
+                    if !ra_bit(&thru, kidx[i], c) {
+                        reloads[c] += w;
+                    }
+                }
+            }
+            a += 1;
+        }
+        if kind == IR_COPY {
+            ra_pair(&mut co, cid[ir_ins_dest(rows, lo + i)], cid[ir_ins_a(rows, lo + i)], w);
+        } else if kind == IR_BIN && pl.fuse[lo + i] == 0 && lost < 0 {
+            ra_pair(&mut co, cid[ir_ins_dest(rows, lo + i)], cid[ir_ins_b(rows, lo + i)], w / 2);
+        } else if kind == IR_CALL {
+            let mut k = 0;
+            while k < 6 && k < ir_ins_llen(rows, lo + i) {
+                let c = cid[ich[ir_ins_lst(rows, lo + i) + k]];
+                if c >= 0 {
+                    ra_add_hint(&mut co, c, ra_arg_reg(k), w);
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    // Net gain per register, best gain, ranges added up.
+    let regs: Vec<i32> = vec![3, 12, 13, 14, 15, 6, 7, 8, 9, 10, 11, 1];
+    let mut best: Vec<i32> = opt_zeros(nc);
+    let mut dense: Vec<i32> = opt_zeros(nc);
+    let mut order: Vec<i32> = Vec::new();
+    let mut c = 0;
+    while c < nc {
+        let mut k = 0;
+        while k < 12 {
+            let r = regs[k];
+            let calls = lost_v[c * 16 + r];
+            let mut st = stores[c] + calls;
+            if ndefs[cands[c]] == 1 && def_w[c] < st {
+                st = def_w[c];
+            }
+            let g = weight[cands[c]] - st - reloads[c] - calls;
+            co.gain[c * 16 + r] = g;
+            if g > best[c] {
+                best[c] = g;
+            }
+            k += 1;
+        }
+        let mut len = 0;
+        let mut s = co.seg_head[c];
+        while s >= 0 {
+            len += co.seg[s + 1] - co.seg[s] + 1;
+            s = co.seg[s + 2];
+        }
+        if len < 1 {
+            len = 1;
+        }
+        dense[c] = best[c] * 4096 / len;
+        if reject[c] == 0 && best[c] > 0 && co.seg_head[c] >= 0 {
+            order.push(c);
+        }
+        c += 1;
+    }
+    if order.len() == 0 {
+        return;
+    }
+    // Parameters arrive in RCX, and some instructions change it.
+    let mut rcx: Vec<i32> = opt_zeros(co.bw);
+    ra_range_take(&mut rcx, 0, 0, 1);
+    i = 0;
+    while i < ni {
+        if !ra_keeps_rcx(rows, lo + i, &*cg) {
+            ra_range_take(&mut rcx, 0, 2 * i + 2, 2 * i + 3);
+        }
+        i += 1;
+    }
+    co.rcx = rcx;
+    // Two orders, whole gain and gain per length: keep the
+    // better result.
+    let mut reg = ra_assign(&co, &ra_sort_desc(&order, &best));
+    let reg2 = ra_assign(&co, &ra_sort_desc(&order, &dense));
+    if reg2[nc] > reg[nc] {
+        reg = reg2;
+    }
+    let mut home: Vec<i32> = opt_zeros(words);
+    let mut used: Vec<i32> = opt_zeros(16);
+    c = 0;
+    while c < nc {
+        let r = reg[c];
+        if r >= 0 {
+            let t = cands[c];
+            cg[CG_HDR + t] = r;
+            let st = stores[c] + lost_v[c * 16 + r];
+            if ndefs[t] == 1 && def_w[c] < st {
+                cg[CG_HDR + 3 * n + t] = CG_HOME;
+                ra_bit_set(&mut home, 0, c);
+            }
+            if ra_is_saved(r) {
+                if used[r] == 0 {
+                    used[r] = 1;
+                    cg[CG_SAVED + cg[CG_NSAVED]] = r;
+                    cg[CG_NSAVED] += 1;
+                }
+            } else {
+                cg[CG_MASK] = cg[CG_MASK] | (1 << r);
+            }
+        }
+        c += 1;
+    }
+
+    // Stores and reloads around the instructions that lose
+    // registers. Backwards per block: a reload is needed when
+    // the register is read before it is lost again (or the
+    // block ends with it live). Forwards: a store only when the
+    // slot is out of date.
+    b = 0;
+    while b < nb {
+        let bs = block_start[b];
+        let be = block_start[b + 1] - 1;
+        let mut any = false;
+        i = bs;
+        while i <= be && !any {
+            any = kill[i] >= 0;
+            i += 1;
+        }
+        if any {
+            // `live` is the set of register values wanted.
+            let mut w = 0;
+            while w < words {
+                live[w] = live_out[b * words + w];
+                w += 1;
+            }
+            i = be;
+            while i >= bs {
+                let lost = kill[i];
+                let call = ir_ins_kind(rows, lo + i) == IR_CALL;
+                if lost >= 0 {
+                    ra_bits(&thru, kidx[i], words, &mut buf);
+                    let mut k = 0;
+                    while k < buf.len() {
+                        let r = reg[buf[k]];
+                        if r >= 0 && (lost & (1 << r)) != 0 {
+                            if ra_bit(&live, 0, buf[k]) {
+                                let next = pl.after[lo + i];
+                                pl.after[lo + i] = ra_chain(&mut pl.chain, cands[buf[k]], r, next);
+                            }
+                            ra_bit_clear(&mut live, 0, buf[k]);
+                        }
+                        k += 1;
+                    }
+                }
+                let mut a = acc_at[i];
+                while a < acc_at[i + 1] {
+                    let c = acc[a] / 2;
+                    if (acc[a] & 1) == 1 {
+                        let r = reg[c];
+                        if lost >= 0 && !call && r >= 0 && (lost & (1 << r)) != 0 && ra_bit(&live, 0, c) {
+                            let next = pl.after[lo + i];
+                            pl.after[lo + i] = ra_chain(&mut pl.chain, cands[c], r, next);
+                        }
+                        ra_bit_clear(&mut live, 0, c);
+                    }
+                    a += 1;
+                }
+                if lost < 0 || call {
+                    a = acc_at[i];
+                    while a < acc_at[i + 1] {
+                        if (acc[a] & 1) == 0 {
+                            ra_bit_set(&mut live, 0, acc[a] / 2);
+                        }
+                        a += 1;
+                    }
+                }
+                i -= 1;
+            }
+            // `live` is the set of slots that hold the value.
+            w = 0;
+            while w < words {
+                live[w] = home[w];
+                w += 1;
+            }
+            i = bs;
+            while i <= be {
+                let lost = kill[i];
+                let helper = lost >= 0 && ir_ins_kind(rows, lo + i) != IR_CALL;
+                if lost >= 0 {
+                    ra_bits(&thru, kidx[i], words, &mut buf);
+                    if helper {
+                        let mut a = acc_at[i];
+                        while a < acc_at[i + 1] {
+                            if (acc[a] & 1) == 0 {
+                                buf.push(acc[a] / 2);
+                            }
+                            a += 1;
+                        }
+                    }
+                    let mut k = 0;
+                    while k < buf.len() {
+                        let c = buf[k];
+                        let r = reg[c];
+                        if r >= 0 && (lost & (1 << r)) != 0 && !ra_bit(&live, 0, c) {
+                            ra_bit_set(&mut live, 0, c);
+                            let next = pl.before[lo + i];
+                            pl.before[lo + i] = ra_chain(&mut pl.chain, cands[c], r, next);
+                        }
+                        k += 1;
+                    }
+                }
+                let mut a = acc_at[i];
+                while a < acc_at[i + 1] {
+                    if (acc[a] & 1) == 1 {
+                        let c = acc[a] / 2;
+                        if helper || ra_bit(&home, 0, c) {
+                            ra_bit_set(&mut live, 0, c);
+                        } else {
+                            ra_bit_clear(&mut live, 0, c);
+                        }
+                    }
+                    a += 1;
+                }
+                i += 1;
+            }
+        }
+        b += 1;
+    }
+}
+
+pub fn ra_chain(chain: &mut Vec<i32>, t: i32, r: i32, next: i32) -> i32 {
+    let at = chain.len();
+    chain.push(t);
+    chain.push(r);
+    chain.push(next);
+    return at;
+}
+
+// Both sides of a move would like the same register.
+pub fn ra_pair(co: &mut RaCost, a: i32, b: i32, w: i32) {
+    if a >= 0 && b >= 0 && a != b {
+        ra_add_hint(&mut *co, a, 16 + b, w);
+        ra_add_hint(&mut *co, b, 16 + a, w);
+    }
+}
+
+// Candidates live at the edges of every block, as bitsets of
+// `words` words per block.
+pub fn ra_liveness(rows: &Vec<i32>, lo: i32, acc: &Vec<i32>, acc_at: &Vec<i32>, block_of: &Vec<i32>, block_start: &Vec<i32>, target: &Vec<i32>, words: i32, live_in: &mut Vec<i32>, live_out: &mut Vec<i32>) {
+    let nb = block_start.len() - 1;
+    // Upward-exposed uses and defs per block.
+    let mut ub: Vec<i32> = opt_zeros(nb * words);
+    let mut db: Vec<i32> = opt_zeros(nb * words);
+    let mut i = 0;
+    while i < block_of.len() {
+        let at = block_of[i] * words;
+        let mut a = acc_at[i];
+        while a < acc_at[i + 1] {
+            if (acc[a] & 1) == 0 && !ra_bit(&db, at, acc[a] / 2) {
+                ra_bit_set(&mut ub, at, acc[a] / 2);
+            }
+            a += 1;
+        }
+        a = acc_at[i];
+        while a < acc_at[i + 1] {
+            if (acc[a] & 1) == 1 {
+                ra_bit_set(&mut db, at, acc[a] / 2);
+            }
+            a += 1;
+        }
+        i += 1;
+    }
     let mut s1: Vec<i32> = ra_fill(nb, -1);
     let mut s2: Vec<i32> = ra_fill(nb, -1);
     let mut b = 0;
@@ -526,8 +1485,6 @@ pub fn ra_plan(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, params: &Vec<i
         }
         b += 1;
     }
-    let mut live_in: Vec<i32> = opt_zeros(nb * words);
-    let mut live_out: Vec<i32> = opt_zeros(nb * words);
     let mut changed = true;
     while changed {
         changed = false;
@@ -553,256 +1510,5 @@ pub fn ra_plan(rows: &Vec<i32>, ich: &Vec<i32>, lo: i32, ni: i32, params: &Vec<i
             }
             b -= 1;
         }
-    }
-    // Widen the intervals to the block edges they are live at.
-    b = 0;
-    while b < nb {
-        let bs = block_start[b] + 1;
-        let be = block_start[b + 1];
-        let mut w = 0;
-        while w < words {
-            let inn = live_in[b * words + w];
-            let out = live_out[b * words + w];
-            if (inn | out) != 0 {
-                let mut c = w * 64;
-                while c < nc && c < (w + 1) * 64 {
-                    let bit = 1 << (c & 63);
-                    if (inn & bit) != 0 {
-                        if bs < start[c] {
-                            start[c] = bs;
-                        }
-                        if bs > end[c] {
-                            end[c] = bs;
-                        }
-                        if b == 0 {
-                            reject[c] = 1;
-                        }
-                    }
-                    if (out & bit) != 0 {
-                        if be < start[c] {
-                            start[c] = be;
-                        }
-                        if be > end[c] {
-                            end[c] = be;
-                        }
-                    }
-                    c += 1;
-                }
-            }
-            w += 1;
-        }
-        b += 1;
-    }
-    i = 0;
-    while i < params.len() {
-        let c = cid[params[i]];
-        if c >= 0 {
-            start[c] = 0;
-            reject[c] = 0;
-        }
-        i += 1;
-    }
-    // cw[p]: summed weight of the clobbering instructions at
-    // positions < p. onext[p]: first position >= p of an
-    // instruction not emitted inline (ni + 1 when none).
-    let mut cw: Vec<i32> = opt_zeros(ni + 2);
-    let mut clob: Vec<i32> = Vec::new();
-    let mut onext: Vec<i32> = ra_fill(ni + 3, ni + 1);
-    i = 0;
-    while i < ni {
-        cw[i + 2] = cw[i + 1];
-        if ra_clobbers(rows, lo + i, keeps) {
-            clob.push(i + 1);
-            cw[i + 2] += wt[i];
-        }
-        i += 1;
-    }
-    i = ni - 1;
-    while i >= 0 {
-        onext[i + 1] = onext[i + 2];
-        if !ra_is_inline(rows, lo + i) {
-            onext[i + 1] = i + 1;
-        }
-        i -= 1;
-    }
-    // Net benefit: accesses saved minus store + reload around
-    // calls. `vol[c]`: may live in a volatile register.
-    let mut gain: Vec<i32> = opt_zeros(nc);
-    let mut vol: Vec<i32> = opt_zeros(nc);
-    let mut order: Vec<i32> = Vec::new();
-    let mut c = 0;
-    while c < nc {
-        if reject[c] == 0 && start[c] <= ni {
-            let s = start[c];
-            let e = end[c];
-            let mut crossed = 0;
-            if e > s + 1 {
-                crossed = cw[e] - cw[s + 1];
-            }
-            gain[c] = weight[cands[c]] - 4 * crossed;
-            if gain[c] > 0 {
-                // Parameters arrive in these registers, so not
-                // for them. A call may define the temp (moved in
-                // after the call) but not read it.
-                if s > 0 {
-                    let mut next = onext[s];
-                    if next == s {
-                        let mut defines = false;
-                        let mut reads = false;
-                        let mut a = acc_at[s - 1];
-                        while a < acc_at[s] {
-                            if acc[a] == cands[c] * 2 + 1 {
-                                defines = true;
-                            }
-                            if acc[a] == cands[c] * 2 {
-                                reads = true;
-                            }
-                            a += 1;
-                        }
-                        if defines && !reads {
-                            next = onext[s + 1];
-                        }
-                    }
-                    if next > e {
-                        vol[c] = 1;
-                    }
-                }
-                order.push(c);
-            }
-        }
-        c += 1;
-    }
-    if order.len() == 0 {
-        return;
-    }
-    order = ra_sort_by(&order, &end, ni + 1);
-    order = ra_sort_by(&order, &start, ni + 1);
-    // Linear scan; the lowest-gain interval is spilled when out
-    // of registers. The free lists are stacks (`*_n` live
-    // entries): rbx and rsi come out first.
-    let mut reg: Vec<i32> = ra_fill(nc, -1);
-    let mut free: Vec<i32> = vec![15, 14, 13, 12, 3];
-    let mut free_n = 5;
-    let mut vfree: Vec<i32> = vec![11, 10, 9, 8, 7, 6];
-    let mut vfree_n = 6;
-    let mut active: Vec<i32> = ra_fill(12, 0);
-    let mut active_n = 0;
-    let mut k = 0;
-    while k < order.len() {
-        let iv = order[k];
-        let mut kept = 0;
-        i = 0;
-        while i < active_n {
-            let o = active[i];
-            if end[o] < start[iv] {
-                if ra_is_volatile(reg[o]) {
-                    vfree[vfree_n] = reg[o];
-                    vfree_n += 1;
-                } else {
-                    free[free_n] = reg[o];
-                    free_n += 1;
-                }
-            } else {
-                active[kept] = o;
-                kept += 1;
-            }
-            i += 1;
-        }
-        active_n = kept;
-        if vol[iv] == 1 && vfree_n > 0 {
-            vfree_n -= 1;
-            reg[iv] = vfree[vfree_n];
-        } else if free_n > 0 {
-            free_n -= 1;
-            reg[iv] = free[free_n];
-        }
-        if reg[iv] >= 0 {
-            active[active_n] = iv;
-            active_n += 1;
-        } else {
-            let mut victim = -1;
-            i = 0;
-            while i < active_n {
-                let o = active[i];
-                if vol[iv] == 1 || !ra_is_volatile(reg[o]) {
-                    if victim < 0 || gain[o] < gain[active[victim]] {
-                        victim = i;
-                    }
-                }
-                i += 1;
-            }
-            if victim >= 0 && gain[active[victim]] < gain[iv] {
-                let o = active[victim];
-                reg[iv] = reg[o];
-                reg[o] = -1;
-                active[victim] = active[active_n - 1];
-                active[active_n - 1] = iv;
-            }
-        }
-        k += 1;
-    }
-    // A callee-saved register costs a save/restore pair per
-    // call of the function: drop the ones that gain too little.
-    let mut total: Vec<i32> = opt_zeros(16);
-    k = 0;
-    while k < order.len() {
-        if reg[order[k]] >= 0 {
-            total[reg[order[k]]] += gain[order[k]];
-        }
-        k += 1;
-    }
-    let mut used: Vec<i32> = opt_zeros(16);
-    k = 0;
-    while k < order.len() {
-        let iv = order[k];
-        let r = reg[iv];
-        if r >= 0 && (ra_is_volatile(r) || total[r] >= RA_MIN_REG_GAIN) {
-            cg[CG_HDR + cands[iv]] = r;
-            if !ra_is_volatile(r) {
-                if used[r] == 0 {
-                    used[r] = 1;
-                    cg[CG_SAVED + cg[CG_NSAVED]] = r;
-                    cg[CG_NSAVED] += 1;
-                }
-                ra_around(&acc, &acc_at, &clob, cands[iv], r, start[iv], end[iv], &mut *ar_head, &mut *ar);
-            }
-        }
-        k += 1;
-    }
-}
-
-// Chain (temp, reg) onto every clobbering instruction strictly
-// inside the interval that does not define the temp itself. A
-// volatile register never spans one.
-pub fn ra_around(acc: &Vec<i32>, acc_at: &Vec<i32>, clob: &Vec<i32>, t: i32, r: i32, s: i32, e: i32, ar_head: &mut Vec<i32>, ar: &mut Vec<i32>) {
-    // First clobber position > s.
-    let mut lo = 0;
-    let mut hi = clob.len();
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if clob[mid] <= s {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    while lo < clob.len() && clob[lo] < e {
-        let i = clob[lo] - 1;
-        let mut defines = false;
-        let mut a = acc_at[i];
-        while a < acc_at[i + 1] {
-            if acc[a] == t * 2 + 1 {
-                defines = true;
-            }
-            a += 1;
-        }
-        if !defines {
-            let at = ar.len();
-            ar.push(t);
-            ar.push(r);
-            ar.push(ar_head[i]);
-            ar_head[i] = at;
-        }
-        lo += 1;
     }
 }
