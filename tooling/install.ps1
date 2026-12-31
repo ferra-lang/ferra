@@ -7,7 +7,7 @@
 #   .\install.ps1 -Sha256 <hash>           # verify against an explicit hash
 #
 # The recommended way to run this is to download it, read it, then run
-# it — do not pipe it straight from the network without reading it.
+# it - do not pipe it straight from the network without reading it.
 # The script never executes anything it downloads: it fetches one
 # binary file (plus an optional checksums file), verifies it, and
 # installs it. It needs no Rust toolchain, no compiler, and no build
@@ -24,14 +24,12 @@
 # alongside the binary, with lines "<sha256>  <asset-name>". When that
 # file is present it is downloaded and the binary is verified against
 # it; a mismatch aborts the install. When it is absent the installer
-# warns and continues — pass -Sha256 <hash> to verify manually.
-# As of 2026-12-09 the published v1.3.0 / v2.0.0 releases have no
-# assets attached at all, so installs from GitHub fail with a clear
-# error until a release publishes the binary (and checksums file).
+# warns and continues - pass -Sha256 <hash> to verify manually.
+# Releases before v4.13.0 did not publish that file.
 #
-# NOTE: this script was not executed on the Linux build host (no
-# PowerShell there). It was reviewed line by line, but run it once on
-# a real Windows machine before recommending it to users.
+# NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads a file
+# without a BOM in the system code page, where the last byte of a UTF-8
+# em dash becomes a quote character and breaks the script.
 
 param(
     [string]$Version = "",
@@ -65,7 +63,7 @@ if (-not $Version) {
         $latest = Invoke-RestMethod -Uri "$ApiBase/releases/latest" -Headers $headers
         $Version = $latest.tag_name
     } catch {
-        throw "Could not resolve the latest release from $ApiBase/releases/latest. The repo may be private — set GITHUB_TOKEN, or pass -Version <tag> explicitly. ($($_.Exception.Message))"
+        throw "Could not resolve the latest release from $ApiBase/releases/latest. The repo may be private - set GITHUB_TOKEN, or pass -Version <tag> explicitly. ($($_.Exception.Message))"
     }
 }
 if (-not $Version.StartsWith("v")) { $Version = "v$Version" }
@@ -87,13 +85,13 @@ try {
     try {
         Invoke-WebRequest -Uri $Url -OutFile $TmpFile -UseBasicParsing
     } catch {
-        throw "Could not download $Url. The release $Version has no asset named $Asset — check that the release publishes a binary for $Platform, or pass -Version <tag> for a release that does. ($($_.Exception.Message))"
+        throw "Could not download $Url. The release $Version has no asset named $Asset - check that the release publishes a binary for $Platform, or pass -Version <tag> for a release that does. ($($_.Exception.Message))"
     }
 
     # --- sanity check: must be a real PE executable, not an error page -----
     $bytes = [System.IO.File]::ReadAllBytes($TmpFile)
     if ($bytes.Length -lt 2 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
-        throw "Downloaded file is not a Windows PE executable (bad MZ magic) — refusing to install."
+        throw "Downloaded file is not a Windows PE executable (bad MZ magic) - refusing to install."
     }
 
     # --- SHA-256 verification ----------------------------------------------
@@ -121,7 +119,7 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $Dest = Join-Path $InstallDir "ferra.exe"
     if ((Test-Path $Dest) -and -not $Force) {
-        throw "$Dest already exists — pass -Force to overwrite it."
+        throw "$Dest already exists - pass -Force to overwrite it."
     }
     Copy-Item $TmpFile $Dest -Force
     Write-Host "Installed $Dest"

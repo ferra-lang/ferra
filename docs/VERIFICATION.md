@@ -43,7 +43,7 @@
 | macOS ARM64 (Mach-O) | **Structural only** — B3 (lock never executed) still open | §4 |
 | Windows x86-64 (PE32+) | **Structural only** — Wine is not installed on this host, so not even the Wine run could be repeated | §5 |
 | Installer `tooling/install.sh` (Linux) | **Executed end-to-end against a local mirror** of the published v3.1.0 binary; tamper + missing-asset cases verified; the real-GitHub path fails clearly without a token (repo is private from this host) | §6 |
-| Installer `tooling/install.ps1` (Windows) | **Not executed** — no PowerShell on this host; statically reviewed only | §6 |
+| Installer `tooling/install.ps1` (Windows) | **Executed 2026-12-31** on Windows 11, Windows PowerShell 5.1, against the published v4.13.0: latest and pinned installs verified SHA-256, a wrong hash was refused; installed binary ran `tests/fib.fer` = 55. Not a clean VM. | §6 |
 | VS Code extension | **Partial checks only** (typecheck, compile, activation under a stub, grammar/snippets/vsix validity); **not run in real VS Code** | §7 |
 | UDP `send_to` end-to-end (B5) | **Still blocked** — sandbox `EPERM`, confirmed again with strace + a Python control | §8 |
 
